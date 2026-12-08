@@ -23,6 +23,10 @@ export interface SummaryInput {
   readonly outOfDiffFindings?: readonly Finding[] | undefined;
   /** Publication counters produced by the review planner and provider outcome. */
   readonly publish?: PublishMetrics | undefined;
+  /** Number of `relatedContext[]` snippets attached to the request. Counters only, never snippet text. */
+  readonly contextSnippetsCount?: number | undefined;
+  /** Characters used by `relatedContext[]`. Rendered only together with `contextSnippetsCount`. */
+  readonly contextChars?: number | undefined;
 }
 
 const SEVERITY_ORDER: readonly Severity[] = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
@@ -80,8 +84,12 @@ export function renderSummary(input: SummaryInput): string {
     `- Findings: ${String(countActive(input.findings))}`,
     `- Highest severity: ${input.highestSeverity}`,
     `- Review decision: ${input.reviewDecision}`,
-    '',
   );
+  const contextLine = contextSection(input.contextSnippetsCount, input.contextChars);
+  if (contextLine !== undefined) {
+    lines.push(contextLine);
+  }
+  lines.push('');
 
   if (!input.skippedEmptyDiff) {
     const counts = countBySeverity(input.findings);
@@ -104,6 +112,20 @@ export function renderSummary(input: SummaryInput): string {
   lines.push(...fileSection('Truncated files', input.truncatedFiles));
 
   return lines.join('\n');
+}
+
+/**
+ * Renders the informational context line, only when both counters are present.
+ * Emits counts only; relatedContext[] content is never accepted or rendered here.
+ */
+function contextSection(
+  snippetsCount: number | undefined,
+  chars: number | undefined,
+): string | undefined {
+  if (snippetsCount === undefined || chars === undefined) {
+    return undefined;
+  }
+  return `- Context: ${String(snippetsCount)} snippets / ${String(chars)} chars`;
 }
 
 /** Renders file-level findings that could not be anchored inline, keeping each fingerprint hidden. */

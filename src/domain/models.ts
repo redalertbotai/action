@@ -174,11 +174,35 @@ export interface ActionConfig {
   readonly apiUrl: string;
   readonly maxDiffChars: number;
   readonly maxContextChars: number;
+  /** Optional combined cap; when absent only `maxContextChars` bounds the context slice. */
+  readonly maxTotalChars?: number;
   readonly excludePaths: readonly string[];
   readonly maxInlineComments: number;
   readonly autoResolve: boolean;
   readonly postCleanReview: boolean;
   readonly llmOverride?: LlmOverride;
+}
+
+/** Relation between a context snippet and the changed code: a definition it depends on, or a caller of it. */
+export type ContextRelation = 'definition' | 'caller';
+
+/**
+ * A connected code snippet sent in `relatedContext[]`.
+ * The field set mirrors exactly what `ApiClient` serializes, so byte accounting stays consistent.
+ */
+export interface RelatedContextItem {
+  /** Workspace-relative file path. */
+  readonly file: string;
+  /** First line of the snippet (1-based, inclusive). */
+  readonly startLine: number;
+  /** Last line of the snippet (1-based, inclusive). */
+  readonly endLine: number;
+  /** Symbol that links the snippet to the changed code. */
+  readonly symbol: string;
+  /** Whether the snippet is a definition the diff depends on or a caller of the diff. */
+  readonly relation: ContextRelation;
+  /** Redacted source text of the snippet. */
+  readonly snippet: string;
 }
 
 /** Body sent to `POST /v1/analyses/pr`. Field names mirror the API DTO. */
@@ -189,7 +213,7 @@ export interface AnalysisRequest {
   readonly headSha: string;
   readonly baseSha: string;
   readonly filteredDiff: string;
-  readonly relatedContext: readonly unknown[];
+  readonly relatedContext: readonly RelatedContextItem[];
   readonly existingThreads: readonly ExistingThread[];
   readonly llmOverride?: LlmOverride;
 }

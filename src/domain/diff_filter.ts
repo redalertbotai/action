@@ -25,9 +25,11 @@ const GENERATED_BASENAMES = new Set([
   'gemfile.lock',
 ]);
 const GENERATED_SUFFIXES = ['.min.js', '.min.css', '.map'];
-const GENERATED_DIRECTORIES = new Set(['dist', 'build', 'vendor', 'node_modules']);
+/** Directory names whose contents are generated or vendored (skipped by the workspace walker). */
+export const GENERATED_DIRECTORIES: ReadonlySet<string> = new Set(['dist', 'build', 'vendor', 'node_modules']);
 
-const SOURCE_EXTENSIONS = new Set([
+/** Source-code file extensions eligible for call-graph context. */
+export const SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.java', '.kt', '.go', '.rs', '.rb',
   '.php', '.cs', '.c', '.h', '.cc', '.cpp', '.hpp', '.swift', '.scala', '.sh',
 ]);

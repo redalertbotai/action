@@ -132,4 +132,27 @@ describe('renderSummary', () => {
   it('renders no publish block when metrics are absent', () => {
     expect(renderSummary(BASE)).not.toContain('| Threads read |');
   });
+
+  it('renders the context line only when both counters are present', () => {
+    const md = renderSummary({ ...BASE, contextSnippetsCount: 4, contextChars: 1234 });
+    expect(md).toContain('- Context: 4 snippets / 1234 chars');
+  });
+
+  it('omits the context line when counters are absent or incomplete', () => {
+    expect(renderSummary(BASE)).not.toContain('- Context:');
+    expect(renderSummary({ ...BASE, contextSnippetsCount: 4 })).not.toContain('- Context:');
+    expect(renderSummary({ ...BASE, contextChars: 100 })).not.toContain('- Context:');
+  });
+
+  it('renders zero context counters explicitly when both are provided', () => {
+    const md = renderSummary({ ...BASE, contextSnippetsCount: 0, contextChars: 0 });
+    expect(md).toContain('- Context: 0 snippets / 0 chars');
+  });
+
+  it('keeps the context line free of snippet or code content', () => {
+    const md = renderSummary({ ...BASE, contextSnippetsCount: 2, contextChars: 512 });
+    const line = md.split('\n').find((l) => l.startsWith('- Context:'));
+    expect(line).toBe('- Context: 2 snippets / 512 chars');
+    expect(md).not.toMatch(/relatedContext|snippet\s*[:=]|filteredDiff/);
+  });
 });

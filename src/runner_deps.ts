@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import type { ActionDeps, ActionEnv } from './main.js';
 import { GitHubProviderAdapter, type GitHubClient } from './adapters/github_adapter.js';
+import { FsWorkspaceReader } from './context/workspace_reader.js';
 import { ExecDiffSource } from './git/git_diff_source.js';
 import { realClock } from './util/clock.js';
 
@@ -49,6 +50,7 @@ export async function createRunnerDeps(env: ActionEnv = process.env): Promise<Ac
     fetch: (url, init) => fetch(url, init),
     clock: realClock,
     gitProvider: await createGitProvider(),
+    workspaceReader: new FsWorkspaceReader(env.GITHUB_WORKSPACE ?? '.'),
   };
 }
 

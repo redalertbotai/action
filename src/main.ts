@@ -1,6 +1,8 @@
 import { ApiClient } from './client/api_client.js';
 import type { AnalysisResult, FetchLike, Logger } from './client/api_client.js';
 import { createGlobMatcher } from './diff_glob.js';
+import { sliceRelatedContext, type SliceResult } from './context/context_slicer.js';
+import type { WorkspaceReader } from './context/workspace_reader.js';
 import { collectAndFilter } from './domain/diff_filter.js';
 import { ActionError, ActionErrorCode } from './domain/errors.js';
 import type { GitProviderAdapter, PrRef } from './adapters/git_provider.js';
@@ -9,10 +11,12 @@ import {
   rank,
   type ActionConfig,
   type AnalysisRequest,
+  type DiffFile,
   type ExistingThread,
   type FailOn,
   type Finding,
   type NewReviewDecision,
+  type RelatedContextItem,
   type ReviewDecision,
   type ReviewPlan,
   type Severity,
@@ -51,6 +55,8 @@ export interface ActionDeps {
   readonly clock: Clock;
   /** Git hosting adapter used to read threads and publish the review. */
   readonly gitProvider: GitProviderAdapter;
+  /** Read-only workspace access used by the call-graph slicer. */
+  readonly workspaceReader: WorkspaceReader;
 }
 
 /** Terminal outcome of `runAction`. `kind` never throws to the caller; failures are reported to `setFailed`. */
@@ -119,6 +125,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const apiUrl = opt('api-url');
   const maxDiffChars = opt('max-diff-chars');
   const maxContextChars = opt('max-context-chars');
+  const maxTotalChars = opt('max-total-chars');
   const excludePaths = opt('exclude-paths');
   const llmBaseUrl = opt('llm-base-url');
   const llmApiKey = opt('llm-api-key');
@@ -133,6 +140,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
     ...(apiUrl !== undefined ? { apiUrl } : {}),
     ...(maxDiffChars !== undefined ? { maxDiffChars } : {}),
     ...(maxContextChars !== undefined ? { maxContextChars } : {}),
+    ...(maxTotalChars !== undefined ? { maxTotalChars } : {}),
     ...(excludePaths !== undefined ? { excludePaths } : {}),
     ...(llmBaseUrl !== undefined ? { llmBaseUrl } : {}),
     ...(llmApiKey !== undefined ? { llmApiKey } : {}),
@@ -150,6 +158,7 @@ function buildRequest(
   headSha: string,
   baseSha: string,
   filteredDiff: string,
+  relatedContext: readonly RelatedContextItem[],
   existingThreads: readonly ExistingThread[],
 ): AnalysisRequest {
   return {
@@ -159,7 +168,7 @@ function buildRequest(
     headSha,
     baseSha,
     filteredDiff,
-    relatedContext: [],
+    relatedContext: [...relatedContext],
     existingThreads: [...existingThreads],
     ...(config.llmOverride !== undefined ? { llmOverride: config.llmOverride } : {}),
   };
@@ -259,6 +268,8 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       return { kind: 'completed', failed: fails, highestSeverity: 'NONE' };
     }
 
+    const slice = await sliceContext(deps, redactor, matcher, config, res.files, res.filteredDiff.length);
+
     const prRef = prRefFrom(deps.env.GITHUB_REPOSITORY ?? 'unknown/unknown', prNumber);
     let existingThreads: readonly ExistingThread[] = [];
     try {
@@ -284,6 +295,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       shas.headSha,
       shas.baseSha,
       res.filteredDiff,
+      slice.items,
       existingThreads,
     );
 
@@ -329,6 +341,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       truncatedFiles: res.truncatedFiles,
       skippedEmptyDiff: false,
       outOfDiffFindings: plan.outOfDiffFindings,
+      ...(slice.items.length > 0 ? { contextSnippetsCount: slice.items.length, contextChars: slice.chars } : {}),
       publish: {
         threadsRead: existingThreads.length,
         inlinePosted: outcome.posted ? plan.inlineComments.length : 0,
@@ -351,6 +364,47 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const message = redactor.redact(toMessage(error));
     deps.setFailed(message);
     return { kind: 'error', message };
+  }
+}
+
+/**
+ * Builds `relatedContext[]` for the current diff. A slicing failure never changes the action
+ * outcome: it degrades to an empty slice with a redacted diagnostic warning.
+ */
+async function sliceContext(
+  deps: ActionDeps,
+  redactor: Redactor,
+  excludeMatcher: (path: string) => boolean,
+  config: ActionConfig,
+  files: readonly DiffFile[],
+  filteredDiffChars: number,
+): Promise<SliceResult> {
+  const empty: SliceResult = { items: [], chars: 0, skippedSensitive: 0, budgetExhausted: false };
+  if (config.maxContextChars === 0) {
+    return empty;
+  }
+  try {
+    return await sliceRelatedContext({
+      files,
+      filteredDiffChars,
+      maxContextChars: config.maxContextChars,
+      ...(config.maxTotalChars !== undefined ? { maxTotalChars: config.maxTotalChars } : {}),
+      workspace: deps.workspaceReader,
+      excludeMatcher,
+      redactor,
+      logger: {
+        info: (message) => deps.info(redactor.redact(message)),
+        warn: (message) =>
+          deps.warning(redactor.redact(`[${ActionErrorCode.CONTEXT_BUDGET}] ${message}`)),
+      },
+    });
+  } catch (error) {
+    deps.warning(
+      redactor.redact(
+        `[${ActionErrorCode.CONTEXT_BUDGET}] related context skipped: ${errorText(error)}`,
+      ),
+    );
+    return empty;
   }
 }
 
