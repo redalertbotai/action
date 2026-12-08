@@ -18,12 +18,18 @@ export interface RawInputs {
   readonly llmBaseUrl?: string;
   readonly llmApiKey?: string;
   readonly llmModel?: string;
+  readonly maxInlineComments?: string;
+  readonly autoResolve?: string;
+  readonly postCleanReview?: string;
 }
 
 const DEFAULT_FAIL_ON: FailOn = 'high';
 const DEFAULT_API_URL = 'https://api.redalertbot.ai';
 const DEFAULT_MAX_DIFF_CHARS = 400_000;
 const DEFAULT_MAX_CONTEXT_CHARS = 100_000;
+const DEFAULT_MAX_INLINE_COMMENTS = 25;
+const DEFAULT_AUTO_RESOLVE = true;
+const DEFAULT_POST_CLEAN_REVIEW = false;
 const MAX_TOTAL_CHARS = 500_000;
 const FAIL_ON_VALUES: readonly FailOn[] = ['critical', 'high', 'medium', 'low', 'none'];
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
@@ -31,6 +37,24 @@ const DIGITS_ONLY = /^\d+$/;
 
 function invalidInput(message: string): ActionError {
   return new ActionError(ActionErrorCode.INVALID_INPUT, message);
+}
+
+/**
+ * Strict boolean parser: accepts `true` / `false` (case-insensitive, trimmed).
+ * Blank or absent input yields `defaultValue`. Any other value is rejected naming the input only.
+ */
+export function parseBoolean(raw: string | undefined, name: string, defaultValue: boolean): boolean {
+  const normalized = normalize(raw)?.toLowerCase();
+  if (normalized === undefined) {
+    return defaultValue;
+  }
+  if (normalized === 'true') {
+    return true;
+  }
+  if (normalized === 'false') {
+    return false;
+  }
+  throw invalidInput(`${name} must be 'true' or 'false'`);
 }
 
 /** Returns the trimmed value, or `undefined` when the input is absent or blank. */
@@ -169,6 +193,16 @@ export function parseConfig(raw: RawInputs): ActionConfig {
   }
   const excludePaths = splitExcludePaths(raw.excludePaths);
   const llmOverride = parseByok(raw);
+  const maxInlineComments = parsePositiveInt(
+    normalize(raw.maxInlineComments) ?? String(DEFAULT_MAX_INLINE_COMMENTS),
+    'max-inline-comments',
+  );
+  const autoResolve = parseBoolean(raw.autoResolve, 'auto-resolve', DEFAULT_AUTO_RESOLVE);
+  const postCleanReview = parseBoolean(
+    raw.postCleanReview,
+    'post-clean-review',
+    DEFAULT_POST_CLEAN_REVIEW,
+  );
 
   return {
     saasApiKey,
@@ -178,6 +212,9 @@ export function parseConfig(raw: RawInputs): ActionConfig {
     maxDiffChars,
     maxContextChars,
     excludePaths,
+    maxInlineComments,
+    autoResolve,
+    postCleanReview,
     ...(llmOverride !== undefined ? { llmOverride } : {}),
   };
 }

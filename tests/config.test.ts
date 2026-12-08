@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ActionError, ActionErrorCode } from '../src/domain/errors';
 import {
   ensureHttps,
+  parseBoolean,
   parseConfig,
   parseNonNegativeInt,
   parsePositiveInt,
@@ -45,6 +46,9 @@ describe('parseConfig defaults', () => {
       maxDiffChars: 400_000,
       maxContextChars: 100_000,
       excludePaths: [],
+      maxInlineComments: 25,
+      autoResolve: true,
+      postCleanReview: false,
     });
     expect(config).not.toHaveProperty('llmOverride');
   });
@@ -282,6 +286,86 @@ describe('BYOK all-or-none', () => {
   it('accepts http llm-base-url on localhost', () => {
     const config = parseConfig({ ...BASE, ...FULL, llmBaseUrl: 'http://localhost:11434/v1' });
     expect(config.llmOverride?.baseUrl).toBe('http://localhost:11434/v1');
+  });
+});
+
+describe('max-inline-comments', () => {
+  it('defaults to 25 when absent or blank', () => {
+    expect(parseConfig(BASE).maxInlineComments).toBe(25);
+    expect(parseConfig({ ...BASE, maxInlineComments: '  ' }).maxInlineComments).toBe(25);
+  });
+
+  it('accepts a valid positive integer', () => {
+    expect(parseConfig({ ...BASE, maxInlineComments: ' 10 ' }).maxInlineComments).toBe(10);
+  });
+
+  it.each(['0', '-3', '2.5', 'many', '1e2'])(
+    'rejects invalid value %s with INVALID_INPUT without echoing it',
+    (value) => {
+      const error = errorOf(() => parseConfig({ ...BASE, maxInlineComments: value }));
+      expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+      expect(error.message).toContain('max-inline-comments');
+      expectNoLeak(error, [value]);
+    },
+  );
+});
+
+describe('parseBoolean (strict, case-insensitive)', () => {
+  it('returns the default for absent or blank input', () => {
+    expect(parseBoolean(undefined, 'x', true)).toBe(true);
+    expect(parseBoolean('', 'x', false)).toBe(false);
+    expect(parseBoolean('   ', 'x', true)).toBe(true);
+  });
+
+  it.each([
+    ['true', true],
+    ['TRUE', true],
+    ['True', true],
+    [' false ', false],
+    ['FALSE', false],
+    ['False', false],
+  ])('parses %s as %s', (raw, expected) => {
+    expect(parseBoolean(raw, 'x', !expected)).toBe(expected);
+  });
+
+  it.each(['yes', 'no', '1', '0', 'on', 'truee', 'enabled'])(
+    'rejects %s naming the input without echoing the value',
+    (value) => {
+      const error = errorOf(() => parseBoolean(value, 'auto-resolve', true));
+      expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+      expect(error.message).toContain('auto-resolve');
+      expectNoLeak(error, [value]);
+    },
+  );
+});
+
+describe('auto-resolve and post-clean-review', () => {
+  it('defaults auto-resolve to true and post-clean-review to false', () => {
+    const config = parseConfig(BASE);
+    expect(config.autoResolve).toBe(true);
+    expect(config.postCleanReview).toBe(false);
+  });
+
+  it('parses case-insensitive boolean values', () => {
+    const config = parseConfig({ ...BASE, autoResolve: 'FALSE', postCleanReview: 'TRUE' });
+    expect(config.autoResolve).toBe(false);
+    expect(config.postCleanReview).toBe(true);
+  });
+
+  it('rejects non-boolean auto-resolve with INVALID_INPUT naming the input', () => {
+    const value = 'maybe-zz';
+    const error = errorOf(() => parseConfig({ ...BASE, autoResolve: value }));
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('auto-resolve');
+    expectNoLeak(error, [value]);
+  });
+
+  it('rejects non-boolean post-clean-review with INVALID_INPUT naming the input', () => {
+    const value = 'sometimes-zz';
+    const error = errorOf(() => parseConfig({ ...BASE, postCleanReview: value }));
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('post-clean-review');
+    expectNoLeak(error, [value]);
   });
 });
 
