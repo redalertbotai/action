@@ -3,15 +3,21 @@ import type { AnalysisResult, FetchLike, Logger } from './client/api_client.js';
 import { createGlobMatcher } from './diff_glob.js';
 import { collectAndFilter } from './domain/diff_filter.js';
 import { ActionError, ActionErrorCode } from './domain/errors.js';
+import type { GitProviderAdapter, PrRef } from './adapters/git_provider.js';
 import {
   computeHighestSeverity,
   rank,
   type ActionConfig,
   type AnalysisRequest,
+  type ExistingThread,
   type FailOn,
   type Finding,
+  type NewReviewDecision,
+  type ReviewDecision,
+  type ReviewPlan,
   type Severity,
 } from './domain/models.js';
+import { planReview } from './domain/review_planner.js';
 import type { DiffSource, PullRequestEventPayload, ShaEnv } from './git/git_diff_source.js';
 import { resolveShas } from './git/git_diff_source.js';
 import { parseConfig, type RawInputs } from './inputs/config.js';
@@ -43,6 +49,8 @@ export interface ActionDeps {
   readonly diffSource: DiffSource;
   readonly fetch: FetchLike;
   readonly clock: Clock;
+  /** Git hosting adapter used to read threads and publish the review. */
+  readonly gitProvider: GitProviderAdapter;
 }
 
 /** Terminal outcome of `runAction`. `kind` never throws to the caller; failures are reported to `setFailed`. */
@@ -76,8 +84,25 @@ export function shouldFail(highest: Severity, failOn: FailOn): boolean {
   return rank(highest) >= rank(failOn.toUpperCase() as Severity);
 }
 
-function reviewDecisionFor(fails: boolean): 'CHANGES_REQUESTED' | 'APPROVED' {
-  return fails ? 'CHANGES_REQUESTED' : 'APPROVED';
+/** Maps the planner verdict to the `review-decision` output value. */
+export function toOutputDecision(decision: ReviewDecision): NewReviewDecision {
+  switch (decision) {
+    case 'APPROVE':
+      return 'APPROVED';
+    case 'REQUEST_CHANGES':
+      return 'CHANGES_REQUESTED';
+    case 'COMMENT':
+      return 'COMMENTED';
+  }
+}
+
+/** Splits `owner/repo` into a PR reference. Rejects malformed slugs before any provider call. */
+function prRefFrom(repoSlug: string, prNumber: number): PrRef {
+  const [owner, repo, ...rest] = repoSlug.split('/');
+  if (owner === undefined || repo === undefined || owner.length === 0 || repo.length === 0 || rest.length > 0) {
+    throw new ActionError(ActionErrorCode.VALIDATION, 'GITHUB_REPOSITORY must be in owner/repo form.');
+  }
+  return { owner, repo, number: prNumber };
 }
 
 function normalizeInput(value: string | undefined): string | undefined {
@@ -98,6 +123,9 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const llmBaseUrl = opt('llm-base-url');
   const llmApiKey = opt('llm-api-key');
   const llmModel = opt('llm-model');
+  const maxInlineComments = opt('max-inline-comments');
+  const autoResolve = opt('auto-resolve');
+  const postCleanReview = opt('post-clean-review');
   return {
     saasApiKey: deps.getInput('saas-api-key'),
     githubToken: deps.getInput('github-token'),
@@ -109,6 +137,9 @@ function readRawInputs(deps: ActionDeps): RawInputs {
     ...(llmBaseUrl !== undefined ? { llmBaseUrl } : {}),
     ...(llmApiKey !== undefined ? { llmApiKey } : {}),
     ...(llmModel !== undefined ? { llmModel } : {}),
+    ...(maxInlineComments !== undefined ? { maxInlineComments } : {}),
+    ...(autoResolve !== undefined ? { autoResolve } : {}),
+    ...(postCleanReview !== undefined ? { postCleanReview } : {}),
   };
 }
 
@@ -119,6 +150,7 @@ function buildRequest(
   headSha: string,
   baseSha: string,
   filteredDiff: string,
+  existingThreads: readonly ExistingThread[],
 ): AnalysisRequest {
   return {
     provider: 'github',
@@ -128,7 +160,7 @@ function buildRequest(
     baseSha,
     filteredDiff,
     relatedContext: [],
-    existingThreads: [],
+    existingThreads: [...existingThreads],
     ...(config.llmOverride !== undefined ? { llmOverride: config.llmOverride } : {}),
   };
 }
@@ -138,7 +170,7 @@ function applyOutputs(
   analysisUuid: string,
   findingsCount: number,
   highest: Severity,
-  decision: 'CHANGES_REQUESTED' | 'APPROVED',
+  decision: NewReviewDecision,
 ): void {
   deps.setOutput(OUTPUT_ANALYSIS_UUID, analysisUuid);
   deps.setOutput(OUTPUT_FINDINGS_COUNT, String(findingsCount));
@@ -209,7 +241,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
 
     if (res.filteredDiff.trim().length === 0 || res.files.length === 0) {
       const fails = shouldFail('NONE', config.failOn);
-      const decision = reviewDecisionFor(fails);
+      const decision = toOutputDecision(fails ? 'REQUEST_CHANGES' : 'APPROVE');
       applyOutputs(deps, '', 0, 'NONE', decision);
       await deps.writeSummary(
         renderSummary({
@@ -225,6 +257,14 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         deps.setFailed(redactor.redact('Highest severity NONE meets the fail-on threshold.'));
       }
       return { kind: 'completed', failed: fails, highestSeverity: 'NONE' };
+    }
+
+    const prRef = prRefFrom(deps.env.GITHUB_REPOSITORY ?? 'unknown/unknown', prNumber);
+    let existingThreads: readonly ExistingThread[] = [];
+    try {
+      existingThreads = await deps.gitProvider.readThreads(prRef);
+    } catch (error) {
+      deps.warning(redactor.redact(`Could not read existing review threads: ${errorText(error)}`));
     }
 
     const apiClient = new ApiClient({
@@ -244,6 +284,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       shas.headSha,
       shas.baseSha,
       res.filteredDiff,
+      existingThreads,
     );
 
     const analysis: AnalysisResult = await apiClient.analyze(request);
@@ -257,23 +298,48 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const highest =
       analysis.highestSeverity ?? computeHighestSeverity(analysis.findings);
     const fails = shouldFail(highest, config.failOn);
-    const decision = reviewDecisionFor(fails);
-    const activeCount = (analysis.findings ?? []).filter(
-      (f: Finding) => f.active,
-    ).length;
+    const findings = analysis.findings ?? [];
+    const plan = planReview({
+      findings,
+      existingThreads,
+      files: res.files,
+      maxInlineComments: config.maxInlineComments,
+      autoResolve: config.autoResolve,
+      failOn: config.failOn,
+      headSha: shas.headSha,
+    });
+    const decision = toOutputDecision(plan.decision);
+    const activeCount = findings.filter((f: Finding) => f.active).length;
 
     applyOutputs(deps, analysis.analysisUuid, activeCount, highest, decision);
-    await deps.writeSummary(
-      renderSummary({
-        analysisUuid: analysis.analysisUuid,
-        findings: analysis.findings ?? [],
-        highestSeverity: highest,
-        reviewDecision: decision,
-        excludedFiles: res.excludedFiles,
-        truncatedFiles: res.truncatedFiles,
-        skippedEmptyDiff: false,
-      }),
+    const outcome = await publishToProvider(
+      deps,
+      redactor,
+      prRef,
+      plan,
+      shas.headSha,
+      config.postCleanReview,
     );
+    const summaryMarkdown = renderSummary({
+      analysisUuid: analysis.analysisUuid,
+      findings,
+      highestSeverity: highest,
+      reviewDecision: decision,
+      excludedFiles: res.excludedFiles,
+      truncatedFiles: res.truncatedFiles,
+      skippedEmptyDiff: false,
+      outOfDiffFindings: plan.outOfDiffFindings,
+      publish: {
+        threadsRead: existingThreads.length,
+        inlinePosted: outcome.posted ? plan.inlineComments.length : 0,
+        outOfDiffPosted: outcome.posted ? plan.outOfDiffFindings.length : 0,
+        duplicatesSkipped: plan.duplicatesSkipped.length,
+        threadsResolved: outcome.resolved,
+        publishDegraded: outcome.degraded,
+      },
+    });
+    await deps.writeSummary(summaryMarkdown);
+    await upsertProviderSummary(deps, redactor, prRef, summaryMarkdown);
 
     if (fails) {
       deps.setFailed(
@@ -285,6 +351,75 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const message = redactor.redact(toMessage(error));
     deps.setFailed(message);
     return { kind: 'error', message };
+  }
+}
+
+/** Extracts a printable message from an unknown thrown value. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Publishes the plan through the git provider. Each write is isolated: a failure is reported as a
+ * redacted warning and never changes the action outcome, which is decided by `fail-on` alone.
+ */
+async function publishToProvider(
+  deps: ActionDeps,
+  redactor: Redactor,
+  prRef: PrRef,
+  plan: ReviewPlan,
+  headSha: string,
+  postCleanReview: boolean,
+): Promise<{ posted: boolean; degraded: boolean; resolved: number }> {
+  const provider = deps.gitProvider;
+  const warn = (error: unknown): void => {
+    deps.warning(redactor.redact(errorText(error)));
+  };
+
+  const shouldPublish =
+    plan.hasChanges || (postCleanReview && plan.decision === 'APPROVE');
+  let posted = false;
+  let degraded = false;
+  if (shouldPublish) {
+    try {
+      const outcome = await provider.publishReview(prRef, plan);
+      posted = outcome.posted;
+      degraded = outcome.degraded;
+      if (outcome.degraded) {
+        deps.warning(
+          redactor.redact(`Review publication was degraded (${outcome.reason ?? 'unknown reason'}).`),
+        );
+      }
+    } catch (error) {
+      warn(error);
+    }
+  }
+
+  let resolved = 0;
+  for (const thread of plan.toResolve) {
+    try {
+      if ((await provider.resolveThread(prRef, thread, headSha)) !== 'skipped') {
+        resolved += 1;
+      }
+    } catch (error) {
+      warn(error);
+    }
+  }
+
+  return { posted, degraded, resolved };
+}
+
+/** Upserts the `<!-- rca-summary -->` comment, isolated so a refusal never fails the action. */
+async function upsertProviderSummary(
+  deps: ActionDeps,
+  redactor: Redactor,
+  prRef: PrRef,
+  summaryMarkdown: string,
+): Promise<void> {
+  try {
+    await deps.gitProvider.upsertSummary(prRef, redactor.redact(summaryMarkdown));
+  } catch (error) {
+    deps.warning(redactor.redact(errorText(error)));
   }
 }
 
@@ -307,5 +442,5 @@ function loggerFrom(deps: ActionDeps, redactor: Redactor): Logger {
  */
 export async function run(): Promise<void> {
   const { createRunnerDeps } = await import('./runner_deps.js');
-  await runAction(createRunnerDeps());
+  await runAction(await createRunnerDeps());
 }

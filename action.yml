@@ -45,6 +45,18 @@ inputs:
     description: 'Optional BYOK LLM model identifier. Requires llm-base-url and llm-api-key (all-or-none).'
     required: false
     default: ''
+  max-inline-comments:
+    description: 'Maximum number of inline review comments published per run (positive integer).'
+    required: false
+    default: '25'
+  auto-resolve:
+    description: 'Whether findings no longer reported by the analysis are automatically resolved (true or false).'
+    required: false
+    default: 'true'
+  post-clean-review:
+    description: 'Whether a clean review is posted when the analysis reports no findings (true or false).'
+    required: false
+    default: 'false'
 
 outputs:
   analysis-uuid:

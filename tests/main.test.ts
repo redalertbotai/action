@@ -11,8 +11,10 @@ vi.mock('@actions/core', () => ({
 }));
 vi.mock('@actions/exec', () => ({ getExecOutput: vi.fn() }));
 
-import { type ActionDeps, parseIgnorePatterns, runAction, shouldFail } from '../src/main';
+import { type ActionDeps, parseIgnorePatterns, runAction, shouldFail, toOutputDecision } from '../src/main';
+import type { GitProviderAdapter } from '../src/adapters/git_provider';
 import type { DiffSource } from '../src/git/git_diff_source';
+import type { ExistingThread, PublishOutcome } from '../src/domain/models';
 import type { FetchLike } from '../src/client/api_client';
 import type { Clock } from '../src/util/clock';
 
@@ -51,6 +53,38 @@ const INPUTS: Record<string, string> = {
   'llm-model': '',
 };
 
+/** Fake git provider: records calls and lets each test dictate the publish outcome. */
+interface FakeGitProvider {
+  readonly provider: GitProviderAdapter;
+  readonly readThreads: ReturnType<typeof vi.fn>;
+  readonly publishReview: ReturnType<typeof vi.fn>;
+  readonly resolveThread: ReturnType<typeof vi.fn>;
+  readonly upsertSummary: ReturnType<typeof vi.fn>;
+}
+
+function makeGitProvider(
+  options: {
+    threads?: readonly ExistingThread[];
+    publishOutcome?: PublishOutcome;
+    canWrite?: boolean;
+  } = {},
+): FakeGitProvider {
+  const readThreads = vi.fn(() => Promise.resolve(options.threads ?? []));
+  const publishReview = vi.fn(() =>
+    Promise.resolve(options.publishOutcome ?? { posted: true, degraded: false }),
+  );
+  const resolveThread = vi.fn(() => Promise.resolve('resolved' as const));
+  const upsertSummary = vi.fn(() => Promise.resolve());
+  const provider: GitProviderAdapter = {
+    readThreads,
+    publishReview,
+    resolveThread,
+    upsertSummary,
+    canWrite: options.canWrite ?? true,
+  };
+  return { provider, readThreads, publishReview, resolveThread, upsertSummary };
+}
+
 const instantClock: Clock = {
   now: () => 0,
   sleep: () => Promise.resolve(),
@@ -63,7 +97,13 @@ function jsonResponse(body: unknown): Response {
   });
 }
 
-function makeDeps(overrides: Partial<ActionDeps> & { fetchBody?: unknown; diff?: string } = {}) {
+function makeDeps(
+  overrides: Partial<ActionDeps> & {
+    fetchBody?: unknown;
+    diff?: string;
+    gitProvider?: GitProviderAdapter;
+  } = {},
+) {
   const outputs: Record<string, string> = {};
   const failures: string[] = [];
   const infos: string[] = [];
@@ -105,6 +145,7 @@ function makeDeps(overrides: Partial<ActionDeps> & { fetchBody?: unknown; diff?:
     diffSource,
     fetch,
     clock: instantClock,
+    gitProvider: overrides.gitProvider ?? makeGitProvider().provider,
     ...overrides,
   };
   return { deps, outputs, failures, summaries, fetchCalls, diffSource };
@@ -183,7 +224,7 @@ describe('runAction', () => {
     const outcome = await runAction(deps);
 
     expect(outcome).toMatchObject({ kind: 'completed', failed: false });
-    expect(outputs['review-decision']).toBe('APPROVED');
+    expect(outputs['review-decision']).toBe('COMMENTED');
     expect(failures).toHaveLength(0);
   });
 
@@ -266,5 +307,156 @@ describe('runAction', () => {
     expect(outcome.kind).toBe('error');
     expect(failures[0]).toContain('FAILED');
     expect(outputs['review-decision']).toBeUndefined();
+  });
+
+  it('sends existingThreads to the API before analyzing', async () => {
+    const thread: ExistingThread = {
+      fingerprint: 'fp-existing',
+      resolved: false,
+      bodySummary: 'Prior finding',
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    let body: unknown;
+    const capturingFetch: FetchLike = (_url, init) => {
+      body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      return Promise.resolve(
+        jsonResponse({ analysisUuid: 'uuid-x', status: 'COMPLETED', findings: [] }),
+      );
+    };
+    const { deps } = makeDeps({ gitProvider: git.provider, fetch: capturingFetch });
+
+    await runAction(deps);
+
+    expect(git.readThreads).toHaveBeenCalledTimes(1);
+    expect((body as { existingThreads: unknown[] }).existingThreads).toEqual([thread]);
+  });
+
+  it('skips publishReview when the plan has no changes but still upserts the summary', async () => {
+    const thread: ExistingThread = {
+      fingerprint: 'fp-1',
+      resolved: false,
+      bodySummary: 'Prior finding',
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    const { deps } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-y', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    await runAction(deps);
+
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('degrades on a forbidden publish without failing the integration', async () => {
+    const git = makeGitProvider({
+      publishOutcome: { posted: false, degraded: true, reason: 'forbidden' },
+    });
+    const { deps, outputs, failures } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-z', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(git.publishReview).toHaveBeenCalledTimes(1);
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true });
+    expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+    expect(failures).toHaveLength(1);
+  });
+
+  it('never throws when the provider write fails, keeping the fail-on outcome', async () => {
+    const git = makeGitProvider();
+    git.publishReview.mockRejectedValueOnce(new Error('boom'));
+    const { deps, failures } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-w', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true });
+    expect(failures).toHaveLength(1);
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves stale threads only when auto-resolve is enabled', async () => {
+    const stale: ExistingThread = {
+      fingerprint: 'fp-stale',
+      resolved: false,
+      bodySummary: 'Old finding',
+    };
+    const git = makeGitProvider({ threads: [stale] });
+    const { deps } = makeDeps({ gitProvider: git.provider });
+
+    await runAction(deps);
+
+    expect(git.resolveThread).toHaveBeenCalledTimes(1);
+  });
+
+  it('emits a three-state review-decision output', async () => {
+    const comment = { ...HIGH_FINDING, file: 'src/other.ts' };
+    const { deps, outputs } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-c', status: 'COMPLETED', findings: [comment] },
+    });
+    deps.getInput = (name) => (name === 'fail-on' ? 'none' : (INPUTS[name] ?? ''));
+
+    await runAction(deps);
+
+    expect(outputs['review-decision']).toBe('COMMENTED');
+  });
+
+  it('does not post a review on a clean run by default', async () => {
+    const git = makeGitProvider();
+    const { deps } = makeDeps({ gitProvider: git.provider });
+
+    await runAction(deps);
+
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('posts a clean APPROVE review when post-clean-review is enabled', async () => {
+    const git = makeGitProvider();
+    const { deps, outputs } = makeDeps({ gitProvider: git.provider });
+    deps.getInput = (name) =>
+      name === 'post-clean-review' ? 'true' : (INPUTS[name] ?? '');
+
+    await runAction(deps);
+
+    expect(git.publishReview).toHaveBeenCalledTimes(1);
+    expect(outputs['review-decision']).toBe('APPROVED');
+  });
+
+  it('renders publication metrics in the step summary', async () => {
+    const thread: ExistingThread = {
+      fingerprint: 'fp-stale',
+      resolved: false,
+      bodySummary: 'Old finding',
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-m', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    await runAction(deps);
+
+    const md = summaries.at(0) ?? '';
+    expect(md).toContain('| Threads read | 1 |');
+    expect(md).toContain('| Inline comments posted | 1 |');
+    expect(md).toContain('| Threads resolved | 1 |');
+  });
+});
+
+describe('toOutputDecision', () => {
+  it.each([
+    ['APPROVE', 'APPROVED'],
+    ['REQUEST_CHANGES', 'CHANGES_REQUESTED'],
+    ['COMMENT', 'COMMENTED'],
+  ] as const)('maps %s -> %s', (input, expected) => {
+    expect(toOutputDecision(input)).toBe(expected);
   });
 });

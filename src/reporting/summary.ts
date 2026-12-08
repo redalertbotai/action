@@ -1,14 +1,28 @@
-import type { Finding, Severity } from '../domain/models.js';
+import type { Finding, NewReviewDecision, Severity } from '../domain/models.js';
+
+/** Counters describing how a review run was published. All optional; omitted rows are not rendered. */
+export interface PublishMetrics {
+  readonly threadsRead?: number | undefined;
+  readonly inlinePosted?: number | undefined;
+  readonly outOfDiffPosted?: number | undefined;
+  readonly duplicatesSkipped?: number | undefined;
+  readonly threadsResolved?: number | undefined;
+  readonly publishDegraded?: boolean | undefined;
+}
 
 /** Input required to render the step summary. Never carries raw diff text or secrets. */
 export interface SummaryInput {
   readonly analysisUuid?: string | undefined;
   readonly findings: readonly Finding[];
   readonly highestSeverity: Severity;
-  readonly reviewDecision: 'CHANGES_REQUESTED' | 'APPROVED';
+  readonly reviewDecision: NewReviewDecision;
   readonly excludedFiles: readonly string[];
   readonly truncatedFiles: readonly string[];
   readonly skippedEmptyDiff: boolean;
+  /** Findings routed to the review body because they fall outside the diff. */
+  readonly outOfDiffFindings?: readonly Finding[] | undefined;
+  /** Publication counters produced by the review planner and provider outcome. */
+  readonly publish?: PublishMetrics | undefined;
 }
 
 const SEVERITY_ORDER: readonly Severity[] = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
@@ -84,8 +98,50 @@ export function renderSummary(input: SummaryInput): string {
     );
   }
 
+  lines.push(...outOfDiffSection(input.outOfDiffFindings ?? []));
+  lines.push(...publishSection(input.publish));
   lines.push(...fileSection('Ignored files', input.excludedFiles));
   lines.push(...fileSection('Truncated files', input.truncatedFiles));
 
   return lines.join('\n');
+}
+
+/** Renders file-level findings that could not be anchored inline, keeping each fingerprint hidden. */
+function outOfDiffSection(findings: readonly Finding[]): string[] {
+  const active = findings.filter((f) => f.active);
+  if (active.length === 0) {
+    return [];
+  }
+  const lines = ['### Out-of-diff / File-level Findings', ''];
+  for (const finding of active) {
+    const location = finding.file !== undefined ? `\`${safeName(finding.file)}\`` : '(no file)';
+    lines.push(`- **[${finding.severity}] ${safeName(finding.title)}** — ${location}`, `  - fingerprint: \`${safeName(finding.fingerprint)}\``);
+  }
+  lines.push('');
+  return lines;
+}
+
+/** Renders the publication counters, omitting absent values. */
+function publishSection(metrics: PublishMetrics | undefined): string[] {
+  if (metrics === undefined) {
+    return [];
+  }
+  const rows: string[] = [];
+  const add = (label: string, value: number | undefined): void => {
+    if (value !== undefined) {
+      rows.push(`| ${label} | ${String(value)} |`);
+    }
+  };
+  add('Threads read', metrics.threadsRead);
+  add('Inline comments posted', metrics.inlinePosted);
+  add('Out-of-diff findings posted', metrics.outOfDiffPosted);
+  add('Duplicates skipped', metrics.duplicatesSkipped);
+  add('Threads resolved', metrics.threadsResolved);
+  if (metrics.publishDegraded !== undefined) {
+    rows.push(`| Publication degraded | ${metrics.publishDegraded ? 'yes' : 'no'} |`);
+  }
+  if (rows.length === 0) {
+    return [];
+  }
+  return ['### Publication metrics', '', '| Metric | Value |', '| --- | --- |', ...rows, ''];
 }

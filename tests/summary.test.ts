@@ -94,4 +94,42 @@ describe('renderSummary', () => {
   it('is deterministic for the same input', () => {
     expect(renderSummary(BASE)).toBe(renderSummary(BASE));
   });
+
+  it('supports the three review decision states', () => {
+    for (const decision of ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED'] as const) {
+      const md = renderSummary({ ...BASE, reviewDecision: decision });
+      expect(md).toContain(`- Review decision: ${decision}`);
+    }
+  });
+
+  it('omits the out-of-diff section when there are no routed findings', () => {
+    const md = renderSummary(BASE);
+    expect(md).not.toContain('Out-of-diff');
+  });
+
+  it('renders out-of-diff findings with their fingerprint, skipping inactive ones', () => {
+    const md = renderSummary({
+      ...BASE,
+      outOfDiffFindings: [finding('MEDIUM'), { ...finding('LOW'), fingerprint: 'fp-old', active: false }],
+    });
+    expect(md).toContain('### Out-of-diff / File-level Findings');
+    expect(md).toContain('fp-MEDIUM-true');
+    expect(md).not.toContain('fp-old');
+  });
+
+  it('renders only the publish counters that are present', () => {
+    const md = renderSummary({
+      ...BASE,
+      publish: { threadsRead: 3, inlinePosted: 2, duplicatesSkipped: 1, publishDegraded: true },
+    });
+    expect(md).toContain('| Threads read | 3 |');
+    expect(md).toContain('| Inline comments posted | 2 |');
+    expect(md).toContain('| Duplicates skipped | 1 |');
+    expect(md).toContain('| Publication degraded | yes |');
+    expect(md).not.toContain('Threads resolved');
+  });
+
+  it('renders no publish block when metrics are absent', () => {
+    expect(renderSummary(BASE)).not.toContain('| Threads read |');
+  });
 });

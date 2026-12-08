@@ -1,0 +1,474 @@
+import { describe, expect, it, vi, type Mock, type MockInstance } from 'vitest';
+import type { Logger } from '../src/client/api_client';
+import {
+  GitHubProviderAdapter,
+  type GitHubClient,
+} from '../src/adapters/github_adapter';
+import type { PrRef } from '../src/adapters/git_provider';
+import type { ExistingThread, ReviewPlan } from '../src/domain/models';
+
+const PR: PrRef = { owner: 'acme', repo: 'app', number: 7 };
+
+const BOT_BODY = '**High** SQL injection\n<!-- rca-finding: fp-abc123 -->';
+const SUMMARY_BODY = 'Summary\n<!-- rca-summary -->';
+
+/** Untyped spy that records arbitrary call arguments for assertion. */
+type AnyMock = Mock<(...args: unknown[]) => Promise<unknown>>;
+
+interface ClientMocks {
+  readonly client: GitHubClient;
+  readonly createReview: AnyMock;
+  readonly createReply: AnyMock;
+  readonly createComment: AnyMock;
+  readonly updateComment: AnyMock;
+  readonly graphql: AnyMock;
+  readonly paginate: AnyMock;
+}
+
+function makeClient(): ClientMocks {
+  const createReview = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const createReply = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const createComment = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const updateComment = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const graphql = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const paginate = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue([]);
+  const client: GitHubClient = {
+    rest: {
+      pulls: { createReview, createReplyForReviewComment: createReply },
+      issues: { createComment, updateComment },
+    },
+    graphql: graphql as unknown as GitHubClient['graphql'],
+    paginate: paginate as unknown as GitHubClient['paginate'],
+  };
+  return { client, createReview, createReply, createComment, updateComment, graphql, paginate };
+}
+
+/** Captures the spies and the logger, so assertions never read a method off the interface object. */
+interface LoggerHarness {
+  readonly logger: Logger;
+  readonly info: MockInstance<(message: string) => void>;
+  readonly warn: MockInstance<(message: string) => void>;
+}
+
+function makeLogger(): LoggerHarness {
+  const info = vi.fn<(message: string) => void>();
+  const warn = vi.fn<(message: string) => void>();
+  return { logger: { info, warn }, info, warn };
+}
+
+function graphqlPage(
+  nodes: readonly unknown[],
+  hasNextPage = false,
+  endCursor: string | null = null,
+): unknown {
+  return {
+    repository: {
+      pullRequest: { reviewThreads: { pageInfo: { hasNextPage, endCursor }, nodes } },
+    },
+  };
+}
+
+function emptyPlan(overrides: Partial<ReviewPlan> = {}): ReviewPlan {
+  return {
+    inlineComments: [],
+    outOfDiffFindings: [],
+    toResolve: [],
+    duplicatesSkipped: [],
+    overflowToSummary: [],
+    decision: 'COMMENT',
+    hasChanges: true,
+    ...overrides,
+  };
+}
+
+const SAMPLE_PLAN = emptyPlan({
+  inlineComments: [
+    { path: 'src/a.ts', line: 10, side: 'RIGHT', body: BOT_BODY, fingerprint: 'fp-abc123' },
+  ],
+  decision: 'REQUEST_CHANGES',
+});
+
+describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
+  it('maps a bot thread to ExistingThread with thread id, file, line and last human reply', async () => {
+    const m = makeClient();
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T1',
+          isResolved: false,
+          path: 'src/a.ts',
+          line: 10,
+          originalLine: 10,
+          comments: {
+            nodes: [
+              { databaseId: 501, body: BOT_BODY, author: { login: 'some-app' } },
+              { databaseId: 502, body: 'False positive, sanitized input', author: { login: 'dev' } },
+            ],
+          },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const threads = await adapter.readThreads(PR);
+
+    expect(threads).toEqual([
+      {
+        fingerprint: 'fp-abc123',
+        threadId: 'T1',
+        commentId: 501,
+        file: 'src/a.ts',
+        line: 10,
+        resolved: false,
+        bodySummary: '**High** SQL injection',
+        developerReply: 'False positive, sanitized input',
+      },
+    ]);
+  });
+
+  it('falls back to originalLine when GitHub returns line:null', async () => {
+    const m = makeClient();
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T2',
+          isResolved: true,
+          path: 'src/b.ts',
+          line: null,
+          originalLine: 42,
+          comments: { nodes: [{ databaseId: 9, body: BOT_BODY, author: null }] },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const [thread] = await adapter.readThreads(PR);
+
+    expect(thread?.line).toBe(42);
+    expect(thread?.resolved).toBe(true);
+  });
+
+  it('omits line and threadId-dependent keys when the anchor is absent', async () => {
+    const m = makeClient();
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T3',
+          isResolved: false,
+          path: null,
+          line: null,
+          originalLine: null,
+          comments: { nodes: [{ databaseId: null, body: BOT_BODY, author: null }] },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const [thread] = await adapter.readThreads(PR);
+
+    expect(thread).not.toHaveProperty('line');
+    expect(thread).not.toHaveProperty('file');
+    expect(thread).not.toHaveProperty('commentId');
+    expect(thread?.threadId).toBe('T3');
+  });
+
+  it('identifies the bot by hidden marker, never by author login', async () => {
+    const m = makeClient();
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T4',
+          isResolved: false,
+          path: 'src/c.ts',
+          line: 1,
+          originalLine: 1,
+          comments: {
+            nodes: [
+              // Human-looking author without marker: not a bot thread.
+              { databaseId: 1, body: 'Please check this', author: { login: 'red-alert[bot]' } },
+            ],
+          },
+        },
+        {
+          id: 'T5',
+          isResolved: false,
+          path: 'src/d.ts',
+          line: 2,
+          originalLine: 2,
+          comments: {
+            nodes: [
+              // Marker present, author is a human login: still a bot comment.
+              { databaseId: 2, body: BOT_BODY, author: { login: 'developer' } },
+            ],
+          },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const threads = await adapter.readThreads(PR);
+
+    expect(threads.map((t) => t.threadId)).toEqual(['T5']);
+  });
+
+  it('follows pageInfo cursors until hasNextPage is false', async () => {
+    const m = makeClient();
+    m.graphql
+      .mockResolvedValueOnce(graphqlPage([], true, 'CUR1'))
+      .mockResolvedValueOnce(
+        graphqlPage(
+          [{ id: 'T6', isResolved: false, path: 'x.ts', line: 3, originalLine: 3, comments: { nodes: [{ databaseId: 3, body: BOT_BODY, author: null }] } }],
+          false,
+          null,
+        ),
+      );
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const threads = await adapter.readThreads(PR);
+
+    expect(m.graphql).toHaveBeenCalledTimes(2);
+    expect(m.graphql.mock.calls[1]?.[1]).toMatchObject({ cursor: 'CUR1', owner: 'acme', repo: 'app', number: 7 });
+    expect(threads).toHaveLength(1);
+  });
+
+  it('falls back to REST when GraphQL fails, with resolved=false and no threadId', async () => {
+    const m = makeClient();
+    m.graphql.mockRejectedValueOnce(Object.assign(new Error('Resource not accessible'), { status: 403 }));
+    m.paginate.mockImplementation((route: unknown) => {
+      if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/comments') {
+        return Promise.resolve([
+          {
+            id: 800,
+            body: BOT_BODY,
+            path: 'src/a.ts',
+            line: 10,
+            original_line: 10,
+            in_reply_to_id: null,
+          },
+          {
+            id: 801,
+            body: 'Looks fine to me',
+            path: 'src/a.ts',
+            line: 10,
+            original_line: 10,
+            in_reply_to_id: 800,
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+    const { logger, warn } = makeLogger();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger });
+
+    const threads = await adapter.readThreads(PR);
+
+    expect(threads).toEqual([
+      {
+        fingerprint: 'fp-abc123',
+        commentId: 800,
+        file: 'src/a.ts',
+        line: 10,
+        resolved: false,
+        bodySummary: '**High** SQL injection',
+        developerReply: 'Looks fine to me',
+      },
+    ]);
+    expect(threads[0]).not.toHaveProperty('threadId');
+    expect(warn).toHaveBeenCalledTimes(1);
+    // The warning must not leak the raw comment body.
+    const firstWarning = warn.mock.calls.at(0)?.[0];
+    expect(String(firstWarning)).not.toContain('SQL injection');
+  });
+});
+
+describe('GitHubProviderAdapter.publishReview', () => {
+  it('submits exactly one review with mapped inline comments', async () => {
+    const m = makeClient();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.publishReview(PR, SAMPLE_PLAN);
+
+    expect(outcome).toEqual({ posted: true, degraded: false });
+    expect(m.createReview).toHaveBeenCalledTimes(1);
+    const firstCall = m.createReview.mock.calls[0]?.[0];
+    expect(firstCall).toMatchObject({
+      owner: 'acme',
+      repo: 'app',
+      pull_number: 7,
+      event: 'REQUEST_CHANGES',
+      comments: [{ path: 'src/a.ts', line: 10, side: 'RIGHT', body: BOT_BODY }],
+    });
+    expect(typeof (firstCall as { body?: unknown } | undefined)?.body).toBe('string');
+  });
+
+  it('does nothing when the plan has no changes', async () => {
+    const m = makeClient();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.publishReview(PR, emptyPlan({ hasChanges: false }));
+
+    expect(outcome).toEqual({ posted: false, degraded: false });
+    expect(m.createReview).not.toHaveBeenCalled();
+  });
+
+  it('retries APPROVE as COMMENT when the token is not allowed to approve', async () => {
+    const m = makeClient();
+    m.createReview
+      .mockRejectedValueOnce(Object.assign(new Error('Unprocessable'), { status: 422 }))
+      .mockResolvedValueOnce({});
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.publishReview(PR, emptyPlan({ decision: 'APPROVE', inlineComments: [] }));
+
+    expect(outcome).toEqual({ posted: true, degraded: true, reason: 'not-allowed-approve' });
+    expect(m.createReview).toHaveBeenCalledTimes(2);
+    expect(m.createReview.mock.calls[0]?.[0]).toMatchObject({ event: 'APPROVE' });
+    expect(m.createReview.mock.calls[1]?.[0]).toMatchObject({ event: 'COMMENT' });
+    expect(adapter.canWrite).toBe(true);
+  });
+
+  it('degrades on 403 and disables further writes', async () => {
+    const m = makeClient();
+    m.createReview.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const { logger, warn } = makeLogger();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger });
+
+    const outcome = await adapter.publishReview(PR, SAMPLE_PLAN);
+
+    expect(outcome).toEqual({ posted: false, degraded: true, reason: 'forbidden' });
+    expect(adapter.canWrite).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    const second = await adapter.publishReview(PR, SAMPLE_PLAN);
+    expect(second).toEqual({ posted: false, degraded: true, reason: 'forbidden' });
+    expect(m.createReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('rethrows non-403 failures that are not APPROVE retries', async () => {
+    const m = makeClient();
+    m.createReview.mockRejectedValueOnce(Object.assign(new Error('Server error'), { status: 500 }));
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await expect(adapter.publishReview(PR, SAMPLE_PLAN)).rejects.toThrow('Server error');
+  });
+});
+
+describe('GitHubProviderAdapter.resolveThread', () => {
+  const thread: ExistingThread = {
+    fingerprint: 'fp-abc123',
+    threadId: 'T1',
+    commentId: 501,
+    resolved: false,
+    bodySummary: 'SQL injection',
+  };
+
+  it('resolves natively through the GraphQL mutation when threadId is present', async () => {
+    const m = makeClient();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.resolveThread(PR, thread, 'abcdef1234567');
+
+    expect(outcome).toBe('resolved');
+    expect(m.graphql).toHaveBeenCalledWith(expect.stringContaining('resolveReviewThread'), { threadId: 'T1' });
+    expect(m.createReply).not.toHaveBeenCalled();
+  });
+
+  it('replies with a marker when the native mutation fails', async () => {
+    const m = makeClient();
+    m.graphql.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.resolveThread(PR, thread, 'abcdef1234567');
+
+    expect(outcome).toBe('replied');
+    expect(m.createReply).toHaveBeenCalledWith({
+      owner: 'acme',
+      repo: 'app',
+      pull_number: 7,
+      comment_id: 501,
+      body: 'Resolved in commit abcdef1\n\n<!-- rca-finding: fp-abc123 -->',
+    });
+  });
+
+  it('replies directly when threadId is absent (REST fallback thread)', async () => {
+    const m = makeClient();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    // Build the thread explicitly: `delete` cannot be used on readonly optional fields.
+    const threadWithoutId: ExistingThread = {
+      fingerprint: thread.fingerprint,
+      commentId: 501,
+      file: 'src/a.ts',
+      line: 10,
+      resolved: false,
+      bodySummary: '**High** SQL injection',
+    };
+
+    const outcome = await adapter.resolveThread(PR, threadWithoutId, 'abcdef1234567');
+
+    expect(outcome).toBe('replied');
+    expect(m.graphql).not.toHaveBeenCalled();
+    expect(m.createReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns skipped when neither threadId nor commentId is available', async () => {
+    const m = makeClient();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const bare: ExistingThread = { fingerprint: 'fp-x', resolved: false, bodySummary: '' };
+
+    const outcome = await adapter.resolveThread(PR, bare, 'abcdef1');
+
+    expect(outcome).toBe('skipped');
+    expect(m.graphql).not.toHaveBeenCalled();
+    expect(m.createReply).not.toHaveBeenCalled();
+  });
+
+  it('returns skipped and disables writes when the reply is forbidden', async () => {
+    const m = makeClient();
+    m.graphql.mockRejectedValueOnce(new Error('graphql denied'));
+    m.createReply.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.resolveThread(PR, thread, 'abcdef1');
+
+    expect(outcome).toBe('skipped');
+    expect(adapter.canWrite).toBe(false);
+  });
+});
+
+describe('GitHubProviderAdapter.upsertSummary', () => {
+  it('updates the existing summary comment instead of creating a second one', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([
+      { id: 1, body: 'unrelated comment' },
+      { id: 55, body: SUMMARY_BODY },
+    ]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await adapter.upsertSummary(PR, 'new summary');
+
+    expect(m.updateComment).toHaveBeenCalledWith({ owner: 'acme', repo: 'app', comment_id: 55, body: 'new summary' });
+    expect(m.createComment).not.toHaveBeenCalled();
+  });
+
+  it('creates a summary comment when none exists', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([{ id: 1, body: 'unrelated comment' }]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await adapter.upsertSummary(PR, 'new summary');
+
+    expect(m.createComment).toHaveBeenCalledTimes(1);
+    expect(m.createComment).toHaveBeenCalledWith({ owner: 'acme', repo: 'app', issue_number: 7, body: 'new summary' });
+    expect(m.updateComment).not.toHaveBeenCalled();
+  });
+
+  it('degrades on 403 without throwing and marks the adapter read-only', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([]);
+    m.createComment.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await expect(adapter.upsertSummary(PR, 'body')).resolves.toBeUndefined();
+    expect(adapter.canWrite).toBe(false);
+  });
+});

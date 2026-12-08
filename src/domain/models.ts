@@ -31,6 +31,67 @@ export interface Finding {
   readonly line?: number;
   readonly title: string;
   readonly active: boolean;
+  /** Vulnerability category (e.g. CWE / OWASP identifier). */
+  readonly category?: string;
+  /** Detailed description of the attack vector or defect. */
+  readonly description?: string;
+  /** Suggested remediation. */
+  readonly recommendation?: string;
+}
+
+/** An existing review thread on the PR, sent to the API as part of `existingThreads[]`. */
+export interface ExistingThread {
+  readonly fingerprint: string;
+  /** GraphQL node id (absent on the REST fallback). */
+  readonly threadId?: string;
+  /** REST comment id. */
+  readonly commentId?: number;
+  readonly file?: string;
+  readonly line?: number;
+  /** GraphQL `isResolved`; REST fallback is `false`. */
+  readonly resolved: boolean;
+  /** First line of the bot comment, sanitized and free of secrets. */
+  readonly bodySummary: string;
+  /** Latest human (non-bot) reply, if any. */
+  readonly developerReply?: string;
+}
+
+/** An inline review comment anchored to a line of the new file (RIGHT side of the diff). */
+export interface InlineComment {
+  readonly path: string;
+  readonly line: number;
+  readonly side: 'RIGHT';
+  readonly body: string;
+  readonly fingerprint: string;
+}
+
+/** Decision submitted with the final PR review. */
+export type ReviewDecision = 'REQUEST_CHANGES' | 'COMMENT' | 'APPROVE';
+
+/** Output value of the `review-decision` action output. */
+export type NewReviewDecision = 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED';
+
+/** Deterministic plan describing how a review run should publish its findings. */
+export interface ReviewPlan {
+  readonly inlineComments: readonly InlineComment[];
+  /** Findings that go to the review body (outside the diff or file missing). */
+  readonly outOfDiffFindings: readonly Finding[];
+  /** Open threads to resolve or close. */
+  readonly toResolve: readonly ExistingThread[];
+  /** Fingerprints skipped because an open thread already exists. */
+  readonly duplicatesSkipped: readonly string[];
+  /** Fingerprints that exceeded `max-inline-comments`. */
+  readonly overflowToSummary: readonly string[];
+  readonly decision: ReviewDecision;
+  /** `false` means only the summary comment needs to be upserted. */
+  readonly hasChanges: boolean;
+}
+
+/** Result of publishing a review through a git provider adapter. */
+export interface PublishOutcome {
+  readonly posted: boolean;
+  readonly degraded: boolean;
+  readonly reason?: 'forbidden' | 'not-allowed-approve';
 }
 
 /**
@@ -114,6 +175,9 @@ export interface ActionConfig {
   readonly maxDiffChars: number;
   readonly maxContextChars: number;
   readonly excludePaths: readonly string[];
+  readonly maxInlineComments: number;
+  readonly autoResolve: boolean;
+  readonly postCleanReview: boolean;
   readonly llmOverride?: LlmOverride;
 }
 
@@ -126,7 +190,7 @@ export interface AnalysisRequest {
   readonly baseSha: string;
   readonly filteredDiff: string;
   readonly relatedContext: readonly unknown[];
-  readonly existingThreads: readonly unknown[];
+  readonly existingThreads: readonly ExistingThread[];
   readonly llmOverride?: LlmOverride;
 }
 
