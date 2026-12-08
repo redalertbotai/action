@@ -23,9 +23,6 @@ export interface Logger {
   warn(message: string): void;
 }
 
-/** Hard ceiling enforced by the backend for `filteredDiff` + `relatedContext`. */
-export const MAX_PAYLOAD_CHARS = 500_000;
-
 /** Polling backoff schedule in milliseconds; the last value is the cap. */
 export const POLL_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 10_000];
 
@@ -137,7 +134,7 @@ export class ApiClient {
   private assertPayloadBudget(request: AnalysisRequest): void {
     const budget = this.maxDiffChars + this.maxContextChars;
     const relatedContextChars = JSON.stringify(request.relatedContext).length;
-    if (budget > MAX_PAYLOAD_CHARS || request.filteredDiff.length + relatedContextChars > budget) {
+    if (request.filteredDiff.length + relatedContextChars > budget) {
       throw new ActionError(
         ActionErrorCode.PAYLOAD_BUDGET_EXCEEDED,
         'Analysis payload exceeds the configured character budget; nothing was sent.',

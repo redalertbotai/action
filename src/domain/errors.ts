@@ -11,6 +11,8 @@ export enum ActionErrorCode {
   PAYLOAD_BUDGET_EXCEEDED = 'PAYLOAD_BUDGET_EXCEEDED',
   VALIDATION = 'VALIDATION',
   PAYLOAD_TOO_LARGE = 'PAYLOAD_TOO_LARGE',
+  /** Non-blocking diagnostic: the context slice reached its character budget. Never used with `setFailed`. */
+  CONTEXT_BUDGET = 'CONTEXT_BUDGET',
   AUTH_FORBIDDEN = 'AUTH_FORBIDDEN',
   LLM_OVERRIDE_REJECTED = 'LLM_OVERRIDE_REJECTED',
   QUOTA_EXCEEDED = 'QUOTA_EXCEEDED',

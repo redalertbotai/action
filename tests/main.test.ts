@@ -17,6 +17,7 @@ import type { DiffSource } from '../src/git/git_diff_source';
 import type { ExistingThread, PublishOutcome } from '../src/domain/models';
 import type { FetchLike } from '../src/client/api_client';
 import type { Clock } from '../src/util/clock';
+import { InMemoryWorkspaceReader, type WorkspaceReader } from '../src/context/workspace_reader';
 
 const SAAS_KEY = 'saas-secret-key-123';
 const GH_TOKEN = 'ghp_secret_token_456';
@@ -39,6 +40,32 @@ const DIFF = [
   '+const b = 2;',
   '',
 ].join('\n');
+
+const CONTEXT_DIFF = [
+  'diff --git a/src/app.ts b/src/app.ts',
+  '--- a/src/app.ts',
+  '+++ b/src/app.ts',
+  '@@ -1,2 +1,3 @@',
+  " import { computeTotal } from './math';",
+  ' const total = computeTotal([1, 2, 3]);',
+  '+console.log(total);',
+  '',
+].join('\n');
+
+const WORKSPACE_FILES: Record<string, string> = {
+  'src/app.ts': [
+    "import { computeTotal } from './math';",
+    'const total = computeTotal([1, 2, 3]);',
+    'console.log(total);',
+    '',
+  ].join('\n'),
+  'src/math.ts': [
+    'export function computeTotal(items: number[]): number {',
+    '  return items.reduce((sum, n) => sum + n, 0);',
+    '}',
+    '',
+  ].join('\n'),
+};
 
 const INPUTS: Record<string, string> = {
   'saas-api-key': SAAS_KEY,
@@ -109,11 +136,15 @@ function makeDeps(
   const infos: string[] = [];
   const summaries: string[] = [];
   const fetchCalls: string[] = [];
+  const fetchBodies: string[] = [];
   const diffSource: DiffSource = {
     getDiff: vi.fn(() => Promise.resolve(overrides.diff ?? DIFF)),
   };
-  const fetch: FetchLike = (url) => {
+  const fetch: FetchLike = (url, init) => {
     fetchCalls.push(url);
+    if (typeof init?.body === 'string') {
+      fetchBodies.push(init.body);
+    }
     return Promise.resolve(
       jsonResponse(overrides.fetchBody ?? { analysisUuid: 'uuid-1', status: 'COMPLETED', findings: [] }),
     );
@@ -146,9 +177,10 @@ function makeDeps(
     fetch,
     clock: instantClock,
     gitProvider: overrides.gitProvider ?? makeGitProvider().provider,
+    workspaceReader: new InMemoryWorkspaceReader(WORKSPACE_FILES),
     ...overrides,
   };
-  return { deps, outputs, failures, summaries, fetchCalls, diffSource };
+  return { deps, outputs, failures, summaries, fetchCalls, fetchBodies, diffSource };
 }
 
 const HIGH_FINDING = {
@@ -458,5 +490,78 @@ describe('toOutputDecision', () => {
     ['COMMENT', 'COMMENTED'],
   ] as const)('maps %s -> %s', (input, expected) => {
     expect(toOutputDecision(input)).toBe(expected);
+  });
+});
+
+describe('related context integration', () => {
+  function requestBody(fetchBodies: readonly string[]): Record<string, unknown> {
+    expect(fetchBodies).toHaveLength(1);
+    return JSON.parse(fetchBodies[0] ?? '{}') as Record<string, unknown>;
+  }
+
+  it('attaches the referenced definition to the analysis request', async () => {
+    const { deps, fetchBodies } = makeDeps({ diff: CONTEXT_DIFF });
+    await runAction(deps);
+
+    const related = requestBody(fetchBodies)['relatedContext'] as Array<Record<string, unknown>>;
+    expect(related).toHaveLength(1);
+    expect(related[0]).toMatchObject({
+      file: 'src/math.ts',
+      symbol: 'computeTotal',
+      relation: 'definition',
+    });
+    expect(String(related[0]?.['snippet'])).toContain('export function computeTotal');
+  });
+
+  it('skips workspace access and sends an empty slice when max-context-chars is 0', async () => {
+    const listSourceFiles = vi.fn(() =>
+      Promise.reject(new Error('must not be called when context is disabled')),
+    );
+    const workspaceReader: WorkspaceReader = {
+      readFile: vi.fn(() => Promise.resolve(null)),
+      listSourceFiles,
+    };
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader,
+      getInput: (name) => (name === 'max-context-chars' ? '0' : (INPUTS[name] ?? '')),
+    });
+    await runAction(deps);
+
+    expect(listSourceFiles).not.toHaveBeenCalled();
+    expect(requestBody(fetchBodies)['relatedContext']).toEqual([]);
+  });
+
+  it('respects max-total-chars by closing the context budget', async () => {
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      getInput: (name) => (name === 'max-total-chars' ? '10' : (INPUTS[name] ?? '')),
+    });
+    await runAction(deps);
+
+    expect(requestBody(fetchBodies)['relatedContext']).toEqual([]);
+  });
+
+  it('degrades to an empty slice and warns when the workspace reader fails', async () => {
+    const workspaceReader: WorkspaceReader = {
+      readFile: () => Promise.resolve(null),
+      listSourceFiles: () => Promise.reject(new Error('workspace unavailable')),
+    };
+    const { deps, failures, fetchBodies } = makeDeps({ diff: CONTEXT_DIFF, workspaceReader });
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('completed');
+    expect(failures).toHaveLength(0);
+    expect(deps.warning).toHaveBeenCalledWith(
+      expect.stringContaining('[CONTEXT_BUDGET] related context skipped'),
+    );
+    expect(requestBody(fetchBodies)['relatedContext']).toEqual([]);
+  });
+
+  it('reports context counters in the review summary', async () => {
+    const { deps, summaries } = makeDeps({ diff: CONTEXT_DIFF });
+    await runAction(deps);
+
+    expect(summaries.join('\n')).toContain('- Context: 1 snippets / ');
   });
 });

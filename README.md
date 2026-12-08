@@ -43,12 +43,13 @@ jobs:
 | `api-url` | no | `https://api.redalertbot.ai` | API base URL. HTTPS required unless `localhost`/`127.0.0.1`. |
 | `max-diff-chars` | no | `400000` | Max characters of filtered diff sent to the API. |
 | `max-context-chars` | no | `100000` | Max characters of related code context sent to the API. |
+| `max-total-chars` | no | `''` | Optional combined cap for filtered diff plus related context. Defaults to `max-diff-chars` + `max-context-chars`. |
 | `exclude-paths` | no | `''` | Comma-separated glob patterns excluded from analysis. |
 | `llm-base-url` | no | `''` | Optional BYOK base URL (all-or-none with the two below). |
 | `llm-api-key` | no | `''` | Optional BYOK API key. Never logged. |
 | `llm-model` | no | `''` | Optional BYOK model identifier. |
 
-`max-diff-chars` + `max-context-chars` must not exceed **500,000** characters combined.
+`max-diff-chars` + `max-context-chars` must not exceed **2,000,000** characters combined (runner memory sanity guard). The action validates payloads against the configured budget; the API enforces the runtime ceiling (`413`/`422`).
 
 ## Outputs
 

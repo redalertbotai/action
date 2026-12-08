@@ -14,6 +14,7 @@ export interface RawInputs {
   readonly apiUrl?: string;
   readonly maxDiffChars?: string;
   readonly maxContextChars?: string;
+  readonly maxTotalChars?: string;
   readonly excludePaths?: string;
   readonly llmBaseUrl?: string;
   readonly llmApiKey?: string;
@@ -30,7 +31,7 @@ const DEFAULT_MAX_CONTEXT_CHARS = 100_000;
 const DEFAULT_MAX_INLINE_COMMENTS = 25;
 const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;
-const MAX_TOTAL_CHARS = 500_000;
+const MAX_RUNNER_BUDGET_CHARS = 2_000_000;
 const FAIL_ON_VALUES: readonly FailOn[] = ['critical', 'high', 'medium', 'low', 'none'];
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
 const DIGITS_ONLY = /^\d+$/;
@@ -186,10 +187,16 @@ export function parseConfig(raw: RawInputs): ActionConfig {
     normalize(raw.maxContextChars) ?? String(DEFAULT_MAX_CONTEXT_CHARS),
     'max-context-chars',
   );
-  if (maxDiffChars + maxContextChars > MAX_TOTAL_CHARS) {
+  const rawMaxTotalChars = normalize(raw.maxTotalChars);
+  const maxTotalChars =
+    rawMaxTotalChars !== undefined ? parsePositiveInt(rawMaxTotalChars, 'max-total-chars') : undefined;
+  if (maxDiffChars + maxContextChars > MAX_RUNNER_BUDGET_CHARS) {
     throw invalidInput(
-      `max-diff-chars + max-context-chars must not exceed ${String(MAX_TOTAL_CHARS)}`,
+      `max-diff-chars + max-context-chars must not exceed ${String(MAX_RUNNER_BUDGET_CHARS)}`,
     );
+  }
+  if (maxTotalChars !== undefined && maxTotalChars > MAX_RUNNER_BUDGET_CHARS) {
+    throw invalidInput(`max-total-chars must not exceed ${String(MAX_RUNNER_BUDGET_CHARS)}`);
   }
   const excludePaths = splitExcludePaths(raw.excludePaths);
   const llmOverride = parseByok(raw);
@@ -211,6 +218,7 @@ export function parseConfig(raw: RawInputs): ActionConfig {
     apiUrl,
     maxDiffChars,
     maxContextChars,
+    ...(maxTotalChars !== undefined ? { maxTotalChars } : {}),
     excludePaths,
     maxInlineComments,
     autoResolve,

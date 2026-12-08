@@ -29,6 +29,10 @@ inputs:
     description: 'Maximum characters of related code context sent to the API (0 to 100000 recommended).'
     required: false
     default: '100000'
+  max-total-chars:
+    description: 'Optional combined cap for filtered diff plus related context characters. Defaults to max-diff-chars + max-context-chars.'
+    required: false
+    default: ''
   exclude-paths:
     description: 'Comma-separated glob patterns of paths to exclude from analysis.'
     required: false

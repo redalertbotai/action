@@ -117,17 +117,35 @@ describe('fail-on validation', () => {
 });
 
 describe('numeric budgets', () => {
-  it('accepts a total exactly equal to 500000', () => {
-    const config = parseConfig({ ...BASE, maxDiffChars: '400000', maxContextChars: '100000' });
-    expect(config.maxDiffChars + config.maxContextChars).toBe(500_000);
+  it('accepts a total above 500000 (no fixed backend clamp)', () => {
+    const config = parseConfig({ ...BASE, maxDiffChars: '400000', maxContextChars: '200000' });
+    expect(config.maxDiffChars + config.maxContextChars).toBe(600_000);
   });
 
-  it('rejects a total above 500000 with INVALID_INPUT', () => {
+  it('accepts a total exactly equal to 2000000', () => {
+    const config = parseConfig({ ...BASE, maxDiffChars: '1000000', maxContextChars: '1000000' });
+    expect(config.maxDiffChars + config.maxContextChars).toBe(2_000_000);
+  });
+
+  it('rejects a total above 2000000 with INVALID_INPUT', () => {
     const error = errorOf(() =>
-      parseConfig({ ...BASE, maxDiffChars: '400000', maxContextChars: '100001' }),
+      parseConfig({ ...BASE, maxDiffChars: '1000000', maxContextChars: '1000001' }),
     );
     expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
-    expect(error.message).toContain('500000');
+    expect(error.message).toContain('2000000');
+  });
+
+  it('accepts max-total-chars when set and omits it otherwise', () => {
+    expect(parseConfig({ ...BASE, maxTotalChars: '150000' }).maxTotalChars).toBe(150_000);
+    expect(parseConfig(BASE)).not.toHaveProperty('maxTotalChars');
+  });
+
+  it('rejects an invalid or oversized max-total-chars', () => {
+    for (const value of ['0', '-1', '2000001']) {
+      const error = errorOf(() => parseConfig({ ...BASE, maxTotalChars: value }));
+      expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+      expect(error.message).toContain('max-total-chars');
+    }
   });
 
   it('accepts max-context-chars of 0', () => {

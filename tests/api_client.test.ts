@@ -237,10 +237,13 @@ describe('ApiClient.analyze', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('rejects a configured budget above the 500000 backend ceiling', async () => {
+  it('accepts a configured budget above 500000 and lets the API enforce the runtime ceiling', async () => {
     const { clock } = makeVirtualClock();
-    const { fetch, calls } = makeFetch([]);
-    const tooBig = new ApiClient({
+    const { fetch, calls } = makeFetch([
+      json(202, { analysisUuid: 'u', status: 'QUEUED' }),
+      json(200, { analysisUuid: 'u', status: 'COMPLETED', findings: [] }),
+    ]);
+    const client = new ApiClient({
       baseUrl: 'https://api.redalertbot.ai',
       apiKey: 'k',
       fetch,
@@ -249,8 +252,8 @@ describe('ApiClient.analyze', () => {
       maxDiffChars: 400_000,
       maxContextChars: 200_000,
     });
-    await expectActionError(tooBig.analyze(request), ActionErrorCode.PAYLOAD_BUDGET_EXCEEDED);
-    expect(calls).toHaveLength(0);
+    await expect(client.analyze(request)).resolves.toMatchObject({ analysisUuid: 'u' });
+    expect(calls).toHaveLength(2);
   });
 
   it('never logs the raw error body or the API key', async () => {
