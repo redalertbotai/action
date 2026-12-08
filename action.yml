@@ -1,5 +1,5 @@
 name: 'Red Alert Bot'
-description: 'AI-powered code review for pull requests: analyzes PR diffs and publishes idempotent inline findings.'
+description: 'AI code review for pull requests and merge requests: analyzes diffs and publishes idempotent inline findings.'
 author: 'redalertbotai'
 
 branding:
@@ -10,9 +10,24 @@ inputs:
   saas-api-key:
     description: 'Red Alert Bot SaaS API key. Stored as a secret and never logged.'
     required: true
+  provider:
+    description: 'Git provider: auto, github or gitlab. Empty or auto detects the runner (GITLAB_CI=true selects gitlab).'
+    required: false
+    default: ''
   github-token:
-    description: 'GitHub token used to read PR context and publish review comments. Never logged.'
-    required: true
+    description: 'GitHub token used to read PR context and publish review comments. Required when the provider is github. Never logged.'
+    required: false
+  gitlab-token:
+    description: 'GitLab token (Project or Group Access Token, or CI_JOB_TOKEN with gitlab-auth job-token). Required when the provider is gitlab. Never logged.'
+    required: false
+  gitlab-url:
+    description: 'GitLab API v4 base URL. Must use HTTPS unless targeting localhost or 127.0.0.1. Defaults to CI_API_V4_URL or https://gitlab.com/api/v4.'
+    required: false
+    default: ''
+  gitlab-auth:
+    description: 'GitLab authentication mode: private-token (PRIVATE-TOKEN header) or job-token (JOB-TOKEN header, GitLab 16.0+).'
+    required: false
+    default: 'private-token'
   fail-on:
     description: 'Lowest finding severity that fails the step: critical, high, medium, low or none.'
     required: false

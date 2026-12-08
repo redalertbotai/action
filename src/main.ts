@@ -16,17 +16,19 @@ import {
   type FailOn,
   type Finding,
   type NewReviewDecision,
+  type PublishOutcome,
   type RelatedContextItem,
   type ReviewDecision,
   type ReviewPlan,
   type Severity,
 } from './domain/models.js';
 import { planReview } from './domain/review_planner.js';
-import type { DiffSource, PullRequestEventPayload, ShaEnv } from './git/git_diff_source.js';
-import { resolveShas } from './git/git_diff_source.js';
+import type { DiffSource, PullRequestEventPayload } from './git/git_diff_source.js';
 import { parseConfig, type RawInputs } from './inputs/config.js';
 import { Redactor } from './reporting/redact.js';
 import { renderSummary } from './reporting/summary.js';
+import { detectProvider, resolveContext } from './source/ci_context.js';
+import { collectSecrets } from './source/secrets.js';
 import type { Clock } from './util/clock.js';
 
 /** Environment variables the orchestration reads from. Tests inject a plain object. */
@@ -37,6 +39,15 @@ export interface ActionEnv {
   readonly GITHUB_BASE_REF?: string | undefined;
   readonly GITHUB_SHA?: string | undefined;
   readonly GITHUB_STEP_SUMMARY?: string | undefined;
+  readonly GITLAB_CI?: string | undefined;
+  readonly CI_PROJECT_PATH?: string | undefined;
+  readonly CI_MERGE_REQUEST_IID?: string | undefined;
+  readonly CI_MERGE_REQUEST_DIFF_BASE_SHA?: string | undefined;
+  readonly CI_COMMIT_SHA?: string | undefined;
+  readonly CI_API_V4_URL?: string | undefined;
+  readonly GITLAB_TOKEN?: string | undefined;
+  readonly CI_JOB_TOKEN?: string | undefined;
+  readonly CI_PROJECT_DIR?: string | undefined;
 }
 
 /** All side-effecting collaborators and runner bindings, injected so tests stay offline. */
@@ -53,8 +64,11 @@ export interface ActionDeps {
   readonly diffSource: DiffSource;
   readonly fetch: FetchLike;
   readonly clock: Clock;
-  /** Git hosting adapter used to read threads and publish the review. */
-  readonly gitProvider: GitProviderAdapter;
+  /**
+   * Resolves the git hosting adapter for the detected provider. Called at most once per run and
+   * memoized by the caller so a rejected construction surfaces as a single classified error.
+   */
+  readonly gitProvider: (config: ActionConfig) => Promise<GitProviderAdapter>;
   /** Read-only workspace access used by the call-graph slicer. */
   readonly workspaceReader: WorkspaceReader;
 }
@@ -102,15 +116,6 @@ export function toOutputDecision(decision: ReviewDecision): NewReviewDecision {
   }
 }
 
-/** Splits `owner/repo` into a PR reference. Rejects malformed slugs before any provider call. */
-function prRefFrom(repoSlug: string, prNumber: number): PrRef {
-  const [owner, repo, ...rest] = repoSlug.split('/');
-  if (owner === undefined || repo === undefined || owner.length === 0 || repo.length === 0 || rest.length > 0) {
-    throw new ActionError(ActionErrorCode.VALIDATION, 'GITHUB_REPOSITORY must be in owner/repo form.');
-  }
-  return { owner, repo, number: prNumber };
-}
-
 function normalizeInput(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
@@ -133,9 +138,17 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const maxInlineComments = opt('max-inline-comments');
   const autoResolve = opt('auto-resolve');
   const postCleanReview = opt('post-clean-review');
+  const provider = opt('provider');
+  const gitlabToken = opt('gitlab-token');
+  const gitlabUrl = opt('gitlab-url');
+  const gitlabAuth = opt('gitlab-auth');
   return {
     saasApiKey: deps.getInput('saas-api-key'),
     githubToken: deps.getInput('github-token'),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(gitlabToken !== undefined ? { gitlabToken } : {}),
+    ...(gitlabUrl !== undefined ? { gitlabUrl } : {}),
+    ...(gitlabAuth !== undefined ? { gitlabAuth } : {}),
     ...(failOn !== undefined ? { failOn } : {}),
     ...(apiUrl !== undefined ? { apiUrl } : {}),
     ...(maxDiffChars !== undefined ? { maxDiffChars } : {}),
@@ -162,7 +175,7 @@ function buildRequest(
   existingThreads: readonly ExistingThread[],
 ): AnalysisRequest {
   return {
-    provider: 'github',
+    provider: config.provider,
     repoSlug,
     prNumber,
     headSha,
@@ -204,9 +217,7 @@ async function loadPayload(deps: ActionDeps): Promise<AnalysisBody> {
 export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
   const raw = readRawInputs(deps);
 
-  const secrets = [raw.saasApiKey, raw.llmApiKey ?? '', raw.githubToken].filter(
-    (s) => s.length > 0,
-  );
+  const secrets = collectSecrets({ raw, env: deps.env });
   for (const secret of secrets) {
     deps.setSecret(secret);
   }
@@ -217,24 +228,21 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       ? `[${error.code}] ${error.message}`
       : (error instanceof Error ? error.message : String(error));
 
+  let providerPromise: Promise<GitProviderAdapter> | undefined;
+  const gitProvider = (config: ActionConfig): Promise<GitProviderAdapter> => {
+    providerPromise ??= deps.gitProvider(config);
+    return providerPromise;
+  };
+
   try {
-    const config = parseConfig(raw);
+    const provider = detectProvider(deps.env, raw.provider);
+    const config = parseConfig(raw, provider);
     const payload = await loadPayload(deps);
+    const context = resolveContext(deps.env, payload, provider);
 
-    if (payload.number === undefined || !Number.isInteger(payload.number)) {
-      throw new ActionError(
-        ActionErrorCode.VALIDATION,
-        'Pull request number is missing from the event payload.',
-      );
-    }
-    const prNumber = payload.number;
-
-    const env: ShaEnv = { GITHUB_BASE_REF: deps.env.GITHUB_BASE_REF, GITHUB_SHA: deps.env.GITHUB_SHA };
-    const shas = resolveShas(payload, env);
-
-    const rawDiff = await deps.diffSource.getDiff(shas.baseSha, shas.headSha);
+    const rawDiff = await deps.diffSource.getDiff(context.baseSha, context.headSha);
     const ignoreContent = await deps
-      .readTextFile(`${deps.env.GITHUB_WORKSPACE ?? '.'}/${REDALERTIGNORE_FILE}`)
+      .readTextFile(`${deps.env.GITHUB_WORKSPACE ?? deps.env.CI_PROJECT_DIR ?? '.'}/${REDALERTIGNORE_FILE}`)
       .catch(() => '');
     const fromIgnore = parseIgnorePatterns(ignoreContent);
     const matcher = createGlobMatcher([...config.excludePaths, ...fromIgnore]);
@@ -260,6 +268,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
           excludedFiles: res.excludedFiles,
           truncatedFiles: res.truncatedFiles,
           skippedEmptyDiff: true,
+          provider: config.provider,
         }),
       );
       if (fails) {
@@ -270,10 +279,11 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
 
     const slice = await sliceContext(deps, redactor, matcher, config, res.files, res.filteredDiff.length);
 
-    const prRef = prRefFrom(deps.env.GITHUB_REPOSITORY ?? 'unknown/unknown', prNumber);
+    const prRef = context.pr;
+    const adapter = await gitProvider(config);
     let existingThreads: readonly ExistingThread[] = [];
     try {
-      existingThreads = await deps.gitProvider.readThreads(prRef);
+      existingThreads = await adapter.readThreads(prRef);
     } catch (error) {
       deps.warning(redactor.redact(`Could not read existing review threads: ${errorText(error)}`));
     }
@@ -290,10 +300,10 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
 
     const request = buildRequest(
       config,
-      deps.env.GITHUB_REPOSITORY ?? 'unknown/unknown',
-      prNumber,
-      shas.headSha,
-      shas.baseSha,
+      `${context.owner}/${context.repo}`,
+      context.prNumber,
+      context.headSha,
+      context.baseSha,
       res.filteredDiff,
       slice.items,
       existingThreads,
@@ -318,7 +328,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       maxInlineComments: config.maxInlineComments,
       autoResolve: config.autoResolve,
       failOn: config.failOn,
-      headSha: shas.headSha,
+      headSha: context.headSha,
     });
     const decision = toOutputDecision(plan.decision);
     const activeCount = findings.filter((f: Finding) => f.active).length;
@@ -327,9 +337,10 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const outcome = await publishToProvider(
       deps,
       redactor,
+      adapter,
       prRef,
       plan,
-      shas.headSha,
+      context.headSha,
       config.postCleanReview,
     );
     const summaryMarkdown = renderSummary({
@@ -340,6 +351,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       excludedFiles: res.excludedFiles,
       truncatedFiles: res.truncatedFiles,
       skippedEmptyDiff: false,
+      provider: config.provider,
       outOfDiffFindings: plan.outOfDiffFindings,
       ...(slice.items.length > 0 ? { contextSnippetsCount: slice.items.length, contextChars: slice.chars } : {}),
       publish: {
@@ -352,7 +364,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       },
     });
     await deps.writeSummary(summaryMarkdown);
-    await upsertProviderSummary(deps, redactor, prRef, summaryMarkdown);
+    await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
 
     if (fails) {
       deps.setFailed(
@@ -414,18 +426,39 @@ function errorText(error: unknown): string {
 }
 
 /**
+ * Maps a `PublishOutcome.reason` to a human-readable degradation detail. Read-only/permission
+ * refusals must be actionable from the logs, so each known reason gets its own explanation.
+ */
+export function degradationDetail(reason: PublishOutcome['reason']): string {
+  switch (reason) {
+    case 'forbidden':
+      return 'forbidden; the token lacks permission to write reviews on this repository';
+    case 'not-allowed-approve':
+      return 'approval rejected; the token cannot approve its own pull request';
+    case 'not-allowed-resolve':
+      return 'thread resolution rejected; the token cannot resolve review threads';
+    case 'position-rejected':
+      return 'position rejected; inline comments could not be anchored and were routed to the summary';
+    case undefined:
+      return 'unknown reason';
+    default:
+      return String(reason);
+  }
+}
+
+/**
  * Publishes the plan through the git provider. Each write is isolated: a failure is reported as a
  * redacted warning and never changes the action outcome, which is decided by `fail-on` alone.
  */
 async function publishToProvider(
   deps: ActionDeps,
   redactor: Redactor,
+  provider: GitProviderAdapter,
   prRef: PrRef,
   plan: ReviewPlan,
   headSha: string,
   postCleanReview: boolean,
 ): Promise<{ posted: boolean; degraded: boolean; resolved: number }> {
-  const provider = deps.gitProvider;
   const warn = (error: unknown): void => {
     deps.warning(redactor.redact(errorText(error)));
   };
@@ -441,7 +474,7 @@ async function publishToProvider(
       degraded = outcome.degraded;
       if (outcome.degraded) {
         deps.warning(
-          redactor.redact(`Review publication was degraded (${outcome.reason ?? 'unknown reason'}).`),
+          redactor.redact(`Review publication was degraded (${degradationDetail(outcome.reason)}).`),
         );
       }
     } catch (error) {
@@ -467,11 +500,12 @@ async function publishToProvider(
 async function upsertProviderSummary(
   deps: ActionDeps,
   redactor: Redactor,
+  provider: GitProviderAdapter,
   prRef: PrRef,
   summaryMarkdown: string,
 ): Promise<void> {
   try {
-    await deps.gitProvider.upsertSummary(prRef, redactor.redact(summaryMarkdown));
+    await provider.upsertSummary(prRef, redactor.redact(summaryMarkdown));
   } catch (error) {
     deps.warning(redactor.redact(errorText(error)));
   }

@@ -40,6 +40,7 @@ describe('parseConfig defaults', () => {
     const config = parseConfig(BASE);
     expect(config).toEqual({
       saasApiKey: SAAS_KEY,
+      provider: 'github',
       githubToken: GH_TOKEN,
       failOn: 'high',
       apiUrl: 'https://api.redalertbot.ai',
@@ -384,6 +385,90 @@ describe('auto-resolve and post-clean-review', () => {
     expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
     expect(error.message).toContain('post-clean-review');
     expectNoLeak(error, [value]);
+  });
+});
+
+describe('provider-aware parsing (GitLab)', () => {
+  const GL_TOKEN = 'gl-token-SECRET-4444';
+  // The runner passes an empty string for unset inputs, so github-token is present but blank.
+  const GL_BASE = { saasApiKey: SAAS_KEY, githubToken: '', gitlabToken: GL_TOKEN };
+
+  it('defaults gitlab-url and gitlab-auth and omits github-token', () => {
+    const config = parseConfig(GL_BASE, 'gitlab');
+    expect(config.provider).toBe('gitlab');
+    expect(config.gitlabToken).toBe(GL_TOKEN);
+    expect(config.gitlabUrl).toBe('https://gitlab.com/api/v4');
+    expect(config.gitlabAuth).toBe('private-token');
+    expect(config).not.toHaveProperty('githubToken');
+  });
+
+  it('does not require github-token when provider is gitlab', () => {
+    expect(() => parseConfig(GL_BASE, 'gitlab')).not.toThrow();
+  });
+
+  it('does not require gitlab-token when provider is github', () => {
+    const config = parseConfig(BASE, 'github');
+    expect(config.githubToken).toBe(GH_TOKEN);
+    expect(config).not.toHaveProperty('gitlabToken');
+    expect(config).not.toHaveProperty('gitlabUrl');
+    expect(config).not.toHaveProperty('gitlabAuth');
+  });
+
+  it('rejects a missing gitlab-token naming only the input', () => {
+    const error = errorOf(() =>
+      parseConfig({ saasApiKey: SAAS_KEY, githubToken: '', gitlabToken: '  ' }, 'gitlab'),
+    );
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('gitlab-token');
+  });
+
+  it('accepts job-token and private-token gitlab-auth values case-insensitively', () => {
+    expect(parseConfig({ ...GL_BASE, gitlabAuth: ' JOB-TOKEN ' }, 'gitlab').gitlabAuth).toBe('job-token');
+    expect(parseConfig({ ...GL_BASE, gitlabAuth: 'private-token' }, 'gitlab').gitlabAuth).toBe(
+      'private-token',
+    );
+  });
+
+  it('rejects an unknown gitlab-auth without echoing it', () => {
+    const value = 'oauth-zz-value';
+    const error = errorOf(() => parseConfig({ ...GL_BASE, gitlabAuth: value }, 'gitlab'));
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('gitlab-auth');
+    expectNoLeak(error, [value]);
+  });
+
+  it('strips trailing slashes from gitlab-url and keeps the configured host', () => {
+    const config = parseConfig(
+      { ...GL_BASE, gitlabUrl: 'https://gitlab.example.com/api/v4///' },
+      'gitlab',
+    );
+    expect(config.gitlabUrl).toBe('https://gitlab.example.com/api/v4');
+  });
+
+  it('accepts http gitlab-url only for localhost', () => {
+    expect(parseConfig({ ...GL_BASE, gitlabUrl: 'http://localhost:8929/api/v4' }, 'gitlab').gitlabUrl).toBe(
+      'http://localhost:8929/api/v4',
+    );
+    const error = errorOf(() =>
+      parseConfig({ ...GL_BASE, gitlabUrl: 'http://gitlab.example.com/api/v4' }, 'gitlab'),
+    );
+    expect(error.code).toBe(ActionErrorCode.INSECURE_URL);
+    expect(error.message).toContain('gitlab.example.com');
+  });
+
+  it('rejects a malformed gitlab-url with INVALID_INPUT without echoing it', () => {
+    const value = 'gitlab url not valid';
+    const error = errorOf(() => parseConfig({ ...GL_BASE, gitlabUrl: value }, 'gitlab'));
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('gitlab-url');
+    expectNoLeak(error, [value]);
+  });
+
+  it('never echoes the GitLab token in validation errors', () => {
+    const error = errorOf(() =>
+      parseConfig({ ...GL_BASE, gitlabUrl: 'ftp://x.example.com', gitlabToken: GL_TOKEN }, 'gitlab'),
+    );
+    expectNoLeak(error, [GL_TOKEN, SAAS_KEY]);
   });
 });
 

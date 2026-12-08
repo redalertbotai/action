@@ -1,14 +1,18 @@
-# Red Alert Bot — GitHub Action
+# Red Alert Bot — CI/CD Action
 
-AI-powered code review for pull requests. The action collects the pull request diff and a
-slice of related code context, submits an asynchronous analysis to
-[Red Alert Bot](https://api.redalertbot.ai), and publishes idempotent findings.
+[![License](https://img.shields.io/badge/license-see%20LICENSE-blue)](./LICENSE)
+[![Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-Red%20Alert%20Bot-red)](https://github.com/marketplace)
 
-- **Stateless client:** no persistence; runs entirely inside the GitHub Actions runner.
-- **Fork-safe by default:** designed for the `pull_request` event with least-privilege tokens.
-- **Offline-tested:** the bundled `dist/index.js` never performs analysis calls during tests.
+AI-powered code review for pull requests (GitHub) and merge requests (GitLab). The action
+collects the diff and a slice of related code context, submits an asynchronous analysis to
+[Red Alert Bot](https://api.redalertbot.ai), and publishes idempotent inline findings.
 
-## Quick start
+- **Stateless client:** no persistence; the action runs entirely inside your CI/CD runner.
+- **Idempotent reviews:** findings are fingerprinted, so re-runs do not duplicate comments.
+- **Least privilege:** designed for the `pull_request` event with minimal token scopes.
+- **Bring your own LLM (BYOK):** optionally route analysis to your own model endpoint.
+
+## GitHub quick start
 
 ```yaml
 name: Red Alert Bot review
@@ -25,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Required: Red Alert Bot diffs base..head, so full history must be present.
+          # Required: the diff is computed between base and head, so full history must be present.
           fetch-depth: 0
       - uses: redalertbotai/red-alert-bot-action@v1
         with:
@@ -33,12 +37,45 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+## GitLab CI
+
+The action ships a reusable GitLab CI template that runs the pinned `dist/index.js` bundle, so
+consumers need neither Node dependencies nor a build step. Include it in your `.gitlab-ci.yml`:
+
+```yaml
+include:
+  - remote: 'https://raw.githubusercontent.com/redalertbotai/red-alert-bot-action/v1/templates/gitlab-ci.yml'
+
+redalert-review:
+  extends: .redalert
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+```
+
+Define these CI/CD variables in your project (mark them **Masked**):
+
+| Variable | Required | Maps to | Description |
+| --- | --- | --- | --- |
+| `REDALERT_API_KEY` | yes | `saas-api-key` | Red Alert Bot SaaS API key. |
+| `GITLAB_TOKEN` | no | `gitlab-token` | Project or Group Access Token. Falls back to `CI_JOB_TOKEN` when unset. |
+| `REDALERT_FAIL_ON` | no | `fail-on` | Defaults to `high`. |
+| `REDALERT_LLM_BASE_URL` / `REDALERT_LLM_API_KEY` / `REDALERT_LLM_MODEL` | no | BYOK | All three are required together. |
+
+The template references tokens only inside its `variables:` block, so they are not echoed in
+job logs. Using `CI_JOB_TOKEN` requires `gitlab-auth: job-token` (GitLab 16.0+); the default
+`private-token` mode expects a Project or Group Access Token. The template sets `GIT_DEPTH: "0"`
+so the merge request base commit is available.
+
 ## Inputs
 
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
 | `saas-api-key` | yes | — | Red Alert Bot SaaS API key. Stored as a secret; never logged. |
-| `github-token` | yes | — | Token used to read PR context and publish reviews. Use `${{ secrets.GITHUB_TOKEN }}`. |
+| `provider` | no | `''` | Git provider: `auto`, `github` or `gitlab`. Empty or `auto` detects the runner (`GITLAB_CI=true` selects `gitlab`). |
+| `github-token` | when provider is `github` | — | Token used to read PR context and publish reviews. Use `${{ secrets.GITHUB_TOKEN }}`. |
+| `gitlab-token` | when provider is `gitlab` | — | GitLab token (Project or Group Access Token, or `CI_JOB_TOKEN` with `job-token`). Never logged. |
+| `gitlab-url` | no | `''` | GitLab API v4 base URL. HTTPS required unless `localhost`/`127.0.0.1`. Empty uses `CI_API_V4_URL`, then `https://gitlab.com/api/v4`. |
+| `gitlab-auth` | no | `private-token` | GitLab auth mode: `private-token` (PRIVATE-TOKEN header) or `job-token` (JOB-TOKEN header, GitLab 16.0+). |
 | `fail-on` | no | `high` | Lowest severity that fails the step: `critical`, `high`, `medium`, `low`, `none`. `none` never fails. |
 | `api-url` | no | `https://api.redalertbot.ai` | API base URL. HTTPS required unless `localhost`/`127.0.0.1`. |
 | `max-diff-chars` | no | `400000` | Max characters of filtered diff sent to the API. |
@@ -48,8 +85,13 @@ jobs:
 | `llm-base-url` | no | `''` | Optional BYOK base URL (all-or-none with the two below). |
 | `llm-api-key` | no | `''` | Optional BYOK API key. Never logged. |
 | `llm-model` | no | `''` | Optional BYOK model identifier. |
+| `max-inline-comments` | no | `25` | Maximum inline review comments published per run (positive integer). |
+| `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`). |
+| `post-clean-review` | no | `false` | Post a clean review when the analysis reports no findings (`true` or `false`). |
 
-`max-diff-chars` + `max-context-chars` must not exceed **2,000,000** characters combined (runner memory sanity guard). The action validates payloads against the configured budget; the API enforces the runtime ceiling (`413`/`422`).
+`max-diff-chars` + `max-context-chars` must not exceed **2,000,000** characters combined (runner
+memory sanity guard). The action validates payloads against the configured budget; the API
+enforces the runtime ceiling (`413`/`422`).
 
 ## Outputs
 
@@ -58,7 +100,14 @@ jobs:
 | `analysis-uuid` | UUID of the created analysis. |
 | `findings-count` | Number of findings reported. |
 | `highest-severity` | `CRITICAL`, `HIGH`, `MEDIUM`, `LOW` or `NONE`. |
-| `review-decision` | `APPROVED` or `CHANGES_REQUESTED`. |
+| `review-decision` | `APPROVED`, `CHANGES_REQUESTED`, or `COMMENTED`. |
+
+## Excluding files: `.redalertignore`
+
+Place a `.redalertignore` file at the repository root to exclude paths (glob patterns, one per
+line; blank lines and lines starting with `#` are ignored). Combine it with the `exclude-paths`
+input when needed. Sensitive files are excluded unconditionally, regardless of these settings:
+`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, and `id_ed25519*`.
 
 ## BYOK (bring your own LLM)
 
@@ -75,20 +124,35 @@ together — a partial configuration fails fast without hitting the network:
           llm-model: my-model-name
 ```
 
+Your LLM credentials are sent only to the configured analysis request, are never written to
+disk, and are never logged.
+
+## Data handling (Zero Retention)
+
+The action is stateless: it writes no analysis data, diffs, or credentials to disk, and it does
+not store context between runs. Only the minimum payload needed for the analysis (filtered diff
+and related context, after sensitive-file exclusion) leaves the runner over HTTPS. Refer to the
+Red Alert Bot service terms for backend retention policies.
+
 ## Event choice: `pull_request` vs `pull_request_target`
 
 Use **`pull_request`**. It runs with a read-only token by default and does not expose
-repository secrets to forked pull requests, which is the safe default for a public repo.
+repository secrets to forked pull requests, which is the safe default for a public repository.
 
-Use **`pull_request_target`** only when you explicitly need write access from forks
-(for example, to comment on PRs opened from forks). This event runs in the context of the
-base branch with **privileged secrets**; never check out and execute untrusted fork code in
-that job. Treat it as an advanced, opt-in configuration.
+Use **`pull_request_target`** only when you explicitly need write access from forks. This event
+runs in the context of the base branch with **privileged secrets**; never check out and execute
+untrusted fork code in that job. Treat it as an advanced, opt-in configuration.
 
 ## Security
 
-See [SECURITY.md](./SECURITY.md) for the secret-handling policy, the sensitive-file
-blocklist, and how to report vulnerabilities.
+See [SECURITY.md](./SECURITY.md) for the secret-handling policy, the sensitive-file blocklist,
+and how to report vulnerabilities. Report security issues privately to
+**security@redalertbot.ai**.
+
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the development setup and the release gate.
+Release history is in [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 

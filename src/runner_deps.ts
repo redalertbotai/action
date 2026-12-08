@@ -5,7 +5,10 @@ import { join } from 'node:path';
 
 import type { ActionDeps, ActionEnv } from './main.js';
 import { GitHubProviderAdapter, type GitHubClient } from './adapters/github_adapter.js';
+import { GitLabProviderAdapter } from './adapters/gitlab_adapter.js';
+import type { GitProviderAdapter } from './adapters/git_provider.js';
 import { FsWorkspaceReader } from './context/workspace_reader.js';
+import type { ActionConfig } from './domain/models.js';
 import { ExecDiffSource } from './git/git_diff_source.js';
 import { realClock } from './util/clock.js';
 
@@ -19,8 +22,8 @@ interface ActionsGithubModule {
  * runtime. Kept isolated from `main.ts` so the orchestration layer stays testable
  * without importing `@actions/core`.
  */
-export async function createRunnerDeps(env: ActionEnv = process.env): Promise<ActionDeps> {
-  return {
+export function createRunnerDeps(env: ActionEnv = process.env): Promise<ActionDeps> {
+  return Promise.resolve({
     env,
     getInput: (name) => core.getInput(name),
     setSecret: (value) => {
@@ -49,9 +52,46 @@ export async function createRunnerDeps(env: ActionEnv = process.env): Promise<Ac
     diffSource: new ExecDiffSource(),
     fetch: (url, init) => fetch(url, init),
     clock: realClock,
-    gitProvider: await createGitProvider(),
-    workspaceReader: new FsWorkspaceReader(env.GITHUB_WORKSPACE ?? '.'),
+    gitProvider: createGitProvider(env),
+    workspaceReader: new FsWorkspaceReader(env.GITHUB_WORKSPACE ?? env.CI_PROJECT_DIR ?? '.'),
+  });
+}
+
+/**
+ * Returns a `gitProvider(config)` thunk that builds the adapter for the detected provider exactly
+ * once and caches it, so both the `github` and `gitlab` wiring can be selected after `parseConfig`.
+ */
+function createGitProvider(env: ActionEnv): (config: ActionConfig) => Promise<GitProviderAdapter> {
+  let cached: Promise<GitProviderAdapter> | undefined;
+  return (config: ActionConfig): Promise<GitProviderAdapter> => {
+    cached ??= config.provider === 'gitlab' ? createGitLabProvider(config, env) : createGitHubProvider();
+    return cached;
   };
+}
+
+/** Builds the GitLab adapter from the validated config, injecting the runner SHAs for `diff_refs`. */
+function createGitLabProvider(config: ActionConfig, env: ActionEnv): Promise<GitProviderAdapter> {
+  const adapter = new GitLabProviderAdapter({
+    baseUrl: config.gitlabUrl ?? 'https://gitlab.com/api/v4',
+    token: config.gitlabToken ?? '',
+    authHeader: config.gitlabAuth === 'job-token' ? 'JOB-TOKEN' : 'PRIVATE-TOKEN',
+    fetch: (url, init) => fetch(url, init),
+    logger: {
+      info: (message) => {
+        core.info(message);
+      },
+      warn: (message) => {
+        core.warning(message);
+      },
+    },
+    env: {
+      ...(env.CI_COMMIT_SHA !== undefined ? { CI_COMMIT_SHA: env.CI_COMMIT_SHA } : {}),
+      ...(env.CI_MERGE_REQUEST_DIFF_BASE_SHA !== undefined
+        ? { CI_MERGE_REQUEST_DIFF_BASE_SHA: env.CI_MERGE_REQUEST_DIFF_BASE_SHA }
+        : {}),
+    },
+  });
+  return Promise.resolve(adapter);
 }
 
 /**
@@ -59,7 +99,7 @@ export async function createRunnerDeps(env: ActionEnv = process.env): Promise<Ac
  * dynamically so the bundle keeps working before the runtime dependency is installed; it is a
  * CJS package, so the ESM namespace is unwrapped via its `default` export.
  */
-async function createGitProvider(): Promise<GitHubProviderAdapter> {
+async function createGitHubProvider(): Promise<GitHubProviderAdapter> {
   const moduleId = '@actions/github';
   const loaded = (await import(/* @vite-ignore */ moduleId)) as unknown as {
     readonly getOctokit?: ActionsGithubModule['getOctokit'];
