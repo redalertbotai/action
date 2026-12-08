@@ -1,0 +1,9 @@
+diff --git a/src/tail.ts b/src/tail.ts
+index a1a1a1a..b2b2b2b 100644
+--- a/src/tail.ts
++++ b/src/tail.ts
+@@ -1 +1 @@
+-export const a = 1;
+\ No newline at end of file
++export const a = 2;
+\ No newline at end of file
