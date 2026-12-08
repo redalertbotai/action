@@ -1,0 +1,15 @@
+[
+  {
+    "id": "disc-bot-2",
+    "resolved": true,
+    "notes": [
+      {
+        "id": 201,
+        "resolvable": true,
+        "resolved": true,
+        "body": "**[LOW] Missing null check**\n\n<!-- rca-finding: fp-null-1 -->",
+        "position": { "new_path": "src/util.ts", "new_line": 7 }
+      }
+    ]
+  }
+]

@@ -1,0 +1,281 @@
+/**
+ * Resilient HTTP client for `POST /v1/analyses/pr` and the polling endpoint.
+ * Transport is injected (`FetchLike`) and time is injected (`Clock`), so tests run fully offline.
+ * Logs never include raw response bodies, headers, diffs or credentials.
+ */
+import { randomUUID } from 'node:crypto';
+import { ActionError, ActionErrorCode } from '../domain/errors';
+import {
+  computeHighestSeverity,
+  type AnalysisRequest,
+  type AnalysisResponse,
+  type AnalysisStatus,
+  type Severity,
+} from '../domain/models';
+import { realClock, type Clock } from '../util/clock';
+
+/** Minimal transport contract; matches the global `fetch` signature. */
+export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+
+/** Logger that receives only sanitized, non-sensitive messages. */
+export interface Logger {
+  info(message: string): void;
+  warn(message: string): void;
+}
+
+/** Polling backoff schedule in milliseconds; the last value is the cap. */
+export const POLL_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 10_000];
+
+/** Client-side deadline for a single analysis, aligned with the backend worker timeout. */
+export const POLLING_DEADLINE_MS = 305_000;
+
+/** Maximum consecutive transient retries during polling. POST is never retried. */
+export const MAX_TRANSIENT_RETRIES = 2;
+
+const TERMINAL_STATUSES: ReadonlySet<AnalysisStatus> = new Set<AnalysisStatus>([
+  'COMPLETED',
+  'FAILED',
+  'LLM_OVERRIDE_REJECTED',
+]);
+
+/** Outcome of classifying a non-2xx HTTP response. */
+export interface ResponseClassification {
+  readonly code: ActionErrorCode;
+  /** `true` only for 502/503/504, which polling may retry. */
+  readonly retryable: boolean;
+}
+
+/**
+ * Pure mapping from HTTP status to an `ActionErrorCode`. The response body is never
+ * inspected or echoed, so it cannot leak into logs or error messages.
+ */
+export function classifyResponse(status: number): ResponseClassification {
+  switch (status) {
+    case 400:
+      return { code: ActionErrorCode.VALIDATION, retryable: false };
+    case 413:
+      return { code: ActionErrorCode.PAYLOAD_TOO_LARGE, retryable: false };
+    case 401:
+    case 403:
+      return { code: ActionErrorCode.AUTH_FORBIDDEN, retryable: false };
+    case 422:
+      return { code: ActionErrorCode.LLM_OVERRIDE_REJECTED, retryable: false };
+    case 429:
+      return { code: ActionErrorCode.QUOTA_EXCEEDED, retryable: false };
+    case 502:
+    case 503:
+    case 504:
+      return { code: ActionErrorCode.API_TRANSIENT_EXHAUSTED, retryable: true };
+    default:
+      return status >= 500
+        ? { code: ActionErrorCode.API_TRANSIENT_EXHAUSTED, retryable: false }
+        : { code: ActionErrorCode.VALIDATION, retryable: false };
+  }
+}
+
+/** Analysis result after a terminal status, with the effective severity resolved. */
+export interface AnalysisResult extends AnalysisResponse {
+  /** `highestSeverity` from the API, or derived from `findings[]` (empty or inactive → `NONE`). */
+  readonly effectiveHighestSeverity: Severity;
+}
+
+export interface ApiClientConfig {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly fetch: FetchLike;
+  readonly clock?: Clock;
+  readonly logger: Logger;
+  /** Stable per-analysis identifier reused on every POST and poll. Defaults to a UUID v4. */
+  readonly requestId?: string;
+  readonly maxDiffChars: number;
+  readonly maxContextChars: number;
+}
+
+/** Client for the asynchronous Red Alert Bot analysis API. */
+export class ApiClient {
+  private readonly baseUrl: string;
+  private readonly apiKey: string;
+  private readonly fetchImpl: FetchLike;
+  private readonly clock: Clock;
+  private readonly logger: Logger;
+  private readonly requestId: string;
+  private readonly maxDiffChars: number;
+  private readonly maxContextChars: number;
+
+  constructor(config: ApiClientConfig) {
+    this.baseUrl = config.baseUrl.replace(/\/+$/, '');
+    this.apiKey = config.apiKey;
+    this.fetchImpl = config.fetch;
+    this.clock = config.clock ?? realClock;
+    this.logger = config.logger;
+    this.requestId = config.requestId ?? randomUUID();
+    this.maxDiffChars = config.maxDiffChars;
+    this.maxContextChars = config.maxContextChars;
+  }
+
+  /**
+   * Submits the analysis and polls until a terminal status or the 305s deadline.
+   * Throws `ActionError` with a classified code on every failure path.
+   */
+  async analyze(request: AnalysisRequest): Promise<AnalysisResult> {
+    this.assertPayloadBudget(request);
+    const startedAt = this.clock.now();
+
+    const submitted = await this.submit(request);
+    this.logger.info(`analysis submitted (status=${submitted.status})`);
+    if (TERMINAL_STATUSES.has(submitted.status)) {
+      return this.finish(submitted);
+    }
+
+    const response = await this.poll(submitted.analysisUuid, startedAt);
+    return this.finish(response);
+  }
+
+  private assertPayloadBudget(request: AnalysisRequest): void {
+    const budget = this.maxDiffChars + this.maxContextChars;
+    const relatedContextChars = JSON.stringify(request.relatedContext).length;
+    if (request.filteredDiff.length + relatedContextChars > budget) {
+      throw new ActionError(
+        ActionErrorCode.PAYLOAD_BUDGET_EXCEEDED,
+        'Analysis payload exceeds the configured character budget; nothing was sent.',
+      );
+    }
+  }
+
+  /** POST without retry: a retried submission could start a duplicate analysis. */
+  private async submit(request: AnalysisRequest): Promise<AnalysisResponse> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}/v1/analyses/pr`, {
+        method: 'POST',
+        headers: this.headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(request),
+      });
+    } catch {
+      throw new ActionError(
+        ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+        'Network error while submitting the analysis; it was not retried.',
+      );
+    }
+
+    const text = await response.text();
+    if (!response.ok) {
+      throw this.httpError(response.status, 'submitting the analysis');
+    }
+    return parseAnalysisBody(text);
+  }
+
+  /** Polls with backoff until a terminal status, the deadline, or retry exhaustion. */
+  private async poll(analysisUuid: string, startedAt: number): Promise<AnalysisResponse> {
+    let attempt = 0;
+    let transientRetries = 0;
+
+    for (;;) {
+      const elapsed = this.clock.now() - startedAt;
+      if (elapsed >= POLLING_DEADLINE_MS) {
+        throw new ActionError(
+          ActionErrorCode.POLLING_DEADLINE,
+          'Analysis did not reach a terminal status within the 305s deadline.',
+        );
+      }
+
+      const delay = backoffDelay(attempt);
+      attempt += 1;
+      await this.clock.sleep(Math.min(delay, POLLING_DEADLINE_MS - elapsed));
+
+      const outcome = await this.pollOnce(analysisUuid);
+      if (outcome.kind === 'transient') {
+        transientRetries += 1;
+        if (transientRetries > MAX_TRANSIENT_RETRIES) {
+          throw new ActionError(
+            ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+            'Analysis polling failed after the maximum number of transient retries.',
+          );
+        }
+        this.logger.warn(`transient polling failure, retry ${transientRetries}/${MAX_TRANSIENT_RETRIES}`);
+        continue;
+      }
+
+      transientRetries = 0;
+      if (TERMINAL_STATUSES.has(outcome.response.status)) {
+        return outcome.response;
+      }
+      this.logger.info(`analysis poll ${attempt} (status=${outcome.response.status})`);
+    }
+  }
+
+  private async pollOnce(
+    analysisUuid: string,
+  ): Promise<{ kind: 'ok'; response: AnalysisResponse } | { kind: 'transient' }> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(
+        `${this.baseUrl}/v1/analyses/${encodeURIComponent(analysisUuid)}`,
+        { method: 'GET', headers: this.headers() },
+      );
+    } catch {
+      return { kind: 'transient' };
+    }
+
+    const text = await response.text();
+    if (response.ok) {
+      return { kind: 'ok', response: parseAnalysisBody(text) };
+    }
+    const classification = classifyResponse(response.status);
+    if (classification.retryable) {
+      return { kind: 'transient' };
+    }
+    throw this.httpError(response.status, 'polling the analysis');
+  }
+
+  private finish(response: AnalysisResponse): AnalysisResult {
+    if (response.status === 'LLM_OVERRIDE_REJECTED') {
+      throw new ActionError(
+        ActionErrorCode.LLM_OVERRIDE_REJECTED,
+        'The BYOK LLM override was rejected by the analysis service.',
+      );
+    }
+    return {
+      ...response,
+      effectiveHighestSeverity: response.highestSeverity ?? computeHighestSeverity(response.findings),
+    };
+  }
+
+  private httpError(status: number, operation: string): ActionError {
+    const { code } = classifyResponse(status);
+    return new ActionError(code, `HTTP ${status} while ${operation}.`);
+  }
+
+  private headers(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      Authorization: `Bearer ${this.apiKey}`,
+      'X-Request-Id': this.requestId,
+      Accept: 'application/json',
+      ...extra,
+    };
+  }
+}
+
+/** Backoff for the Nth poll (0-based): 2s, 4s, 8s, then capped at 10s. */
+function backoffDelay(attempt: number): number {
+  const index = Math.min(attempt, POLL_BACKOFF_MS.length - 1);
+  return POLL_BACKOFF_MS[index] ?? POLL_BACKOFF_MS[POLL_BACKOFF_MS.length - 1] ?? 10_000;
+}
+
+function parseAnalysisBody(text: string): AnalysisResponse {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ActionError(ActionErrorCode.VALIDATION, 'Analysis service returned a non-JSON response.');
+  }
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    typeof (parsed as { analysisUuid?: unknown }).analysisUuid !== 'string' ||
+    typeof (parsed as { status?: unknown }).status !== 'string'
+  ) {
+    throw new ActionError(ActionErrorCode.VALIDATION, 'Analysis service returned an unexpected response shape.');
+  }
+  return parsed as AnalysisResponse;
+}

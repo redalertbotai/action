@@ -1,0 +1,640 @@
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@actions/core', () => ({
+  getInput: vi.fn(() => ''),
+  setSecret: vi.fn(),
+  setOutput: vi.fn(),
+  setFailed: vi.fn(),
+  info: vi.fn(),
+  warning: vi.fn(),
+  summary: { addRaw: vi.fn(() => ({ write: vi.fn(() => Promise.resolve()) })) },
+}));
+vi.mock('@actions/exec', () => ({ getExecOutput: vi.fn() }));
+
+import { type ActionDeps, parseIgnorePatterns, runAction, shouldFail, toOutputDecision } from '../src/main';
+import type { GitProviderAdapter } from '../src/adapters/git_provider';
+import type { DiffSource } from '../src/git/git_diff_source';
+import type { ExistingThread, PublishOutcome } from '../src/domain/models';
+import type { FetchLike } from '../src/client/api_client';
+import type { Clock } from '../src/util/clock';
+import { InMemoryWorkspaceReader, type WorkspaceReader } from '../src/context/workspace_reader';
+
+const SAAS_KEY = 'saas-secret-key-123';
+const GH_TOKEN = 'ghp_secret_token_456';
+const EVENT_PATH = '/tmp/event.json';
+
+const EVENT = {
+  number: 42,
+  pull_request: {
+    base: { sha: 'a'.repeat(40) },
+    head: { sha: 'b'.repeat(40) },
+  },
+};
+
+const DIFF = [
+  'diff --git a/src/app.ts b/src/app.ts',
+  '--- a/src/app.ts',
+  '+++ b/src/app.ts',
+  '@@ -1,1 +1,2 @@',
+  ' const a = 1;',
+  '+const b = 2;',
+  '',
+].join('\n');
+
+const CONTEXT_DIFF = [
+  'diff --git a/src/app.ts b/src/app.ts',
+  '--- a/src/app.ts',
+  '+++ b/src/app.ts',
+  '@@ -1,2 +1,3 @@',
+  " import { computeTotal } from './math';",
+  ' const total = computeTotal([1, 2, 3]);',
+  '+console.log(total);',
+  '',
+].join('\n');
+
+const WORKSPACE_FILES: Record<string, string> = {
+  'src/app.ts': [
+    "import { computeTotal } from './math';",
+    'const total = computeTotal([1, 2, 3]);',
+    'console.log(total);',
+    '',
+  ].join('\n'),
+  'src/math.ts': [
+    'export function computeTotal(items: number[]): number {',
+    '  return items.reduce((sum, n) => sum + n, 0);',
+    '}',
+    '',
+  ].join('\n'),
+};
+
+const INPUTS: Record<string, string> = {
+  'saas-api-key': SAAS_KEY,
+  'github-token': GH_TOKEN,
+  'fail-on': 'high',
+  'api-url': 'https://api.redalertbot.ai',
+  'max-diff-chars': '100000',
+  'max-context-chars': '50000',
+  'exclude-paths': '',
+  'llm-base-url': '',
+  'llm-api-key': '',
+  'llm-model': '',
+};
+
+/** Fake git provider: records calls and lets each test dictate the publish outcome. */
+interface FakeGitProvider {
+  readonly provider: GitProviderAdapter;
+  readonly readThreads: ReturnType<typeof vi.fn>;
+  readonly publishReview: ReturnType<typeof vi.fn>;
+  readonly resolveThread: ReturnType<typeof vi.fn>;
+  readonly upsertSummary: ReturnType<typeof vi.fn>;
+}
+
+function makeGitProvider(
+  options: {
+    threads?: readonly ExistingThread[];
+    publishOutcome?: PublishOutcome;
+    canWrite?: boolean;
+  } = {},
+): FakeGitProvider {
+  const readThreads = vi.fn(() => Promise.resolve(options.threads ?? []));
+  const publishReview = vi.fn(() =>
+    Promise.resolve(options.publishOutcome ?? { posted: true, degraded: false }),
+  );
+  const resolveThread = vi.fn(() => Promise.resolve('resolved' as const));
+  const upsertSummary = vi.fn(() => Promise.resolve());
+  const provider: GitProviderAdapter = {
+    readThreads,
+    publishReview,
+    resolveThread,
+    upsertSummary,
+    canWrite: options.canWrite ?? true,
+  };
+  return { provider, readThreads, publishReview, resolveThread, upsertSummary };
+}
+
+const instantClock: Clock = {
+  now: () => 0,
+  sleep: () => Promise.resolve(),
+};
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeDeps(
+  overrides: Partial<Omit<ActionDeps, 'gitProvider'>> & {
+    fetchBody?: unknown;
+    diff?: string;
+    gitProvider?: GitProviderAdapter;
+  } = {},
+) {
+  const { fetchBody = { analysisUuid: 'uuid-1', status: 'COMPLETED', findings: [] }, diff = DIFF, gitProvider: providerOverride, ...rest } = overrides;
+  const outputs: Record<string, string> = {};
+  const failures: string[] = [];
+  const infos: string[] = [];
+  const summaries: string[] = [];
+  const fetchCalls: string[] = [];
+  const fetchBodies: string[] = [];
+  const diffSource: DiffSource = {
+    getDiff: vi.fn(() => Promise.resolve(diff)),
+  };
+  const fetch: FetchLike = (url, init) => {
+    fetchCalls.push(url);
+    if (typeof init?.body === 'string') {
+      fetchBodies.push(init.body);
+    }
+    return Promise.resolve(
+      jsonResponse(fetchBody),
+    );
+  };
+  const files: Record<string, string> = { [EVENT_PATH]: JSON.stringify(EVENT) };
+  const adapter = providerOverride ?? makeGitProvider().provider;
+  const deps: ActionDeps = {
+    env: {
+      GITHUB_REPOSITORY: 'acme/app',
+      GITHUB_EVENT_PATH: EVENT_PATH,
+      GITHUB_WORKSPACE: '/workspace',
+    },
+    getInput: (name) => INPUTS[name] ?? '',
+    setSecret: vi.fn(),
+    setOutput: (name, value) => {
+      outputs[name] = value;
+    },
+    setFailed: (message) => {
+      failures.push(message);
+    },
+    info: (message) => {
+      infos.push(message);
+    },
+    warning: vi.fn(),
+    writeSummary: (markdown) => {
+      summaries.push(markdown);
+      return Promise.resolve();
+    },
+    readTextFile: (filePath) => Promise.resolve(files[filePath] ?? ''),
+    diffSource,
+    fetch,
+    clock: instantClock,
+    gitProvider: () => Promise.resolve(adapter),
+    workspaceReader: new InMemoryWorkspaceReader(WORKSPACE_FILES),
+    ...rest,
+  };
+  return { deps, outputs, failures, summaries, fetchCalls, fetchBodies, diffSource };
+}
+
+const HIGH_FINDING = {
+  fingerprint: 'fp-1',
+  severity: 'HIGH',
+  file: 'src/app.ts',
+  line: 2,
+  title: 'Unsafe call',
+  active: true,
+};
+
+describe('shouldFail', () => {
+  it.each([
+    ['CRITICAL', 'critical', true],
+    ['HIGH', 'critical', false],
+    ['HIGH', 'high', true],
+    ['MEDIUM', 'high', false],
+    ['MEDIUM', 'medium', true],
+    ['LOW', 'medium', false],
+    ['LOW', 'low', true],
+    ['NONE', 'low', false],
+    ['CRITICAL', 'none', false],
+  ] as const)('severity %s with fail-on %s -> %s', (severity, failOn, expected) => {
+    expect(shouldFail(severity, failOn)).toBe(expected);
+  });
+});
+
+describe('parseIgnorePatterns', () => {
+  it('ignores blank lines and comments and trims entries', () => {
+    expect(parseIgnorePatterns('# comment\n\n  dist/**  \r\nsrc/generated/*.ts\n')).toEqual([
+      'dist/**',
+      'src/generated/*.ts',
+    ]);
+  });
+});
+
+describe('runAction', () => {
+  it('skips the API and reports APPROVED when the diff is empty', async () => {
+    const { deps, outputs, summaries, fetchCalls } = makeDeps({ diff: '' });
+    const outcome = await runAction(deps);
+
+    expect(fetchCalls).toHaveLength(0);
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false, highestSeverity: 'NONE' });
+    expect(outputs).toEqual({
+      'analysis-uuid': '',
+      'findings-count': '0',
+      'highest-severity': 'NONE',
+      'review-decision': 'APPROVED',
+    });
+    expect(summaries[0]).toContain('The analysis API was not called');
+  });
+
+  it('fails the step and requests changes when findings reach the fail-on threshold', async () => {
+    const { deps, outputs, failures } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-2', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true, highestSeverity: 'HIGH' });
+    expect(outputs['analysis-uuid']).toBe('uuid-2');
+    expect(outputs['findings-count']).toBe('1');
+    expect(outputs['highest-severity']).toBe('HIGH');
+    expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+    expect(failures).toHaveLength(1);
+  });
+
+  it('never fails the step when fail-on is none', async () => {
+    const critical = { ...HIGH_FINDING, severity: 'CRITICAL' };
+    const { deps, outputs, failures } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-3', status: 'COMPLETED', findings: [critical] },
+    });
+    deps.getInput = (name) => (name === 'fail-on' ? 'none' : (INPUTS[name] ?? ''));
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(outputs['review-decision']).toBe('COMMENTED');
+    expect(failures).toHaveLength(0);
+  });
+
+  it('does not count inactive findings toward the output or the severity', async () => {
+    const inactive = { ...HIGH_FINDING, active: false };
+    const { deps, outputs } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-4', status: 'COMPLETED', findings: [inactive] },
+    });
+    await runAction(deps);
+
+    expect(outputs['findings-count']).toBe('0');
+    expect(outputs['highest-severity']).toBe('NONE');
+    expect(outputs['review-decision']).toBe('APPROVED');
+  });
+
+  it('runs normally when .redalertignore is absent', async () => {
+    const { deps, fetchCalls } = makeDeps();
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('completed');
+    expect(fetchCalls).toHaveLength(1);
+  });
+
+  it('registers secrets with setSecret before doing any work', async () => {
+    const { deps } = makeDeps();
+    const setSecret = deps.setSecret;
+    await runAction(deps);
+
+    expect(setSecret).toHaveBeenCalledWith(SAAS_KEY);
+    expect(setSecret).toHaveBeenCalledWith(GH_TOKEN);
+  });
+
+  it('masks secrets before config validation can fail (D4 ordering)', async () => {
+    const { deps, failures } = makeDeps();
+    deps.getInput = (name) =>
+      name === 'fail-on' ? 'not-a-level' : (INPUTS[name] ?? '');
+    const setSecret = deps.setSecret;
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(setSecret).toHaveBeenCalledWith(SAAS_KEY);
+    expect(setSecret).toHaveBeenCalledWith(GH_TOKEN);
+    expect(failures.join('\n')).not.toContain(SAAS_KEY);
+    expect(failures.join('\n')).not.toContain(GH_TOKEN);
+  });
+
+  it('reports a missing pull request number without calling the API', async () => {
+    const { deps, failures, fetchCalls } = makeDeps();
+    const files: Record<string, string> = { [EVENT_PATH]: JSON.stringify({ pull_request: EVENT.pull_request }) };
+    deps.readTextFile = (filePath) => Promise.resolve(files[filePath] ?? '');
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(failures[0]).toContain('Pull request number is missing');
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it('never leaks the API key or GitHub token into the failure message', async () => {
+    const { deps, failures } = makeDeps({
+      fetch: () => Promise.reject(new Error(`network down for ${SAAS_KEY} and ${GH_TOKEN}`)),
+    });
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(failures.join('\n')).not.toContain(SAAS_KEY);
+    expect(failures.join('\n')).not.toContain(GH_TOKEN);
+  });
+
+  it('redacts secrets echoed in finding titles inside the job summary', async () => {
+    const leaky = { ...HIGH_FINDING, severity: 'LOW', title: `Token ${GH_TOKEN} exposed` };
+    const { deps, summaries } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-5', status: 'COMPLETED', findings: [leaky] },
+    });
+    await runAction(deps);
+
+    expect(summaries[0]).not.toContain(GH_TOKEN);
+  });
+
+  it('keeps diff content out of the job summary', async () => {
+    const { deps, summaries } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-6', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+    await runAction(deps);
+
+    expect(summaries[0]).not.toContain('const b = 2;');
+  });
+
+  it('reports a non-COMPLETED terminal status as an error', async () => {
+    const { deps, outputs, failures } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-7', status: 'FAILED' },
+    });
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(failures[0]).toContain('FAILED');
+    expect(outputs['review-decision']).toBeUndefined();
+  });
+
+  it('sends existingThreads to the API before analyzing', async () => {
+    const thread: ExistingThread = {
+      fingerprint: 'fp-existing',
+      resolved: false,
+      bodySummary: 'Prior finding',
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    let body: unknown;
+    const capturingFetch: FetchLike = (_url, init) => {
+      body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      return Promise.resolve(
+        jsonResponse({ analysisUuid: 'uuid-x', status: 'COMPLETED', findings: [] }),
+      );
+    };
+    const { deps } = makeDeps({ gitProvider: git.provider, fetch: capturingFetch });
+
+    await runAction(deps);
+
+    expect(git.readThreads).toHaveBeenCalledTimes(1);
+    expect((body as { existingThreads: unknown[] }).existingThreads).toEqual([thread]);
+  });
+
+  it('skips publishReview when the plan has no changes but still upserts the summary', async () => {
+    const thread: ExistingThread = {
+      fingerprint: 'fp-1',
+      resolved: false,
+      bodySummary: 'Prior finding',
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    const { deps } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-y', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    await runAction(deps);
+
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('degrades on a forbidden publish without failing the integration', async () => {
+    const git = makeGitProvider({
+      publishOutcome: { posted: false, degraded: true, reason: 'forbidden' },
+    });
+    const { deps, outputs, failures } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-z', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(git.publishReview).toHaveBeenCalledTimes(1);
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true });
+    expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+    expect(failures).toHaveLength(1);
+  });
+
+  it('never throws when the provider write fails, keeping the fail-on outcome', async () => {
+    const git = makeGitProvider();
+    git.publishReview.mockRejectedValueOnce(new Error('boom'));
+    const { deps, failures } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-w', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true });
+    expect(failures).toHaveLength(1);
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves stale threads only when auto-resolve is enabled', async () => {
+    const stale: ExistingThread = {
+      fingerprint: 'fp-stale',
+      resolved: false,
+      bodySummary: 'Old finding',
+    };
+    const git = makeGitProvider({ threads: [stale] });
+    const { deps } = makeDeps({ gitProvider: git.provider });
+
+    await runAction(deps);
+
+    expect(git.resolveThread).toHaveBeenCalledTimes(1);
+  });
+
+  it('emits a three-state review-decision output', async () => {
+    const comment = { ...HIGH_FINDING, file: 'src/other.ts' };
+    const { deps, outputs } = makeDeps({
+      fetchBody: { analysisUuid: 'uuid-c', status: 'COMPLETED', findings: [comment] },
+    });
+    deps.getInput = (name) => (name === 'fail-on' ? 'none' : (INPUTS[name] ?? ''));
+
+    await runAction(deps);
+
+    expect(outputs['review-decision']).toBe('COMMENTED');
+  });
+
+  it('does not post a review on a clean run by default', async () => {
+    const git = makeGitProvider();
+    const { deps } = makeDeps({ gitProvider: git.provider });
+
+    await runAction(deps);
+
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('posts a clean APPROVE review when post-clean-review is enabled', async () => {
+    const git = makeGitProvider();
+    const { deps, outputs } = makeDeps({ gitProvider: git.provider });
+    deps.getInput = (name) =>
+      name === 'post-clean-review' ? 'true' : (INPUTS[name] ?? '');
+
+    await runAction(deps);
+
+    expect(git.publishReview).toHaveBeenCalledTimes(1);
+    expect(outputs['review-decision']).toBe('APPROVED');
+  });
+
+  it('renders publication metrics in the step summary', async () => {
+    const thread: ExistingThread = {
+      fingerprint: 'fp-stale',
+      resolved: false,
+      bodySummary: 'Old finding',
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-m', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    await runAction(deps);
+
+    const md = summaries.at(0) ?? '';
+    expect(md).toContain('| Threads read | 1 |');
+    expect(md).toContain('| Inline comments posted | 1 |');
+    expect(md).toContain('| Threads resolved | 1 |');
+  });
+});
+
+describe('toOutputDecision', () => {
+  it.each([
+    ['APPROVE', 'APPROVED'],
+    ['REQUEST_CHANGES', 'CHANGES_REQUESTED'],
+    ['COMMENT', 'COMMENTED'],
+  ] as const)('maps %s -> %s', (input, expected) => {
+    expect(toOutputDecision(input)).toBe(expected);
+  });
+});
+
+describe('related context integration', () => {
+  function requestBody(fetchBodies: readonly string[]): Record<string, unknown> {
+    expect(fetchBodies).toHaveLength(1);
+    return JSON.parse(fetchBodies[0] ?? '{}') as Record<string, unknown>;
+  }
+
+  it('attaches the referenced definition to the analysis request', async () => {
+    const { deps, fetchBodies } = makeDeps({ diff: CONTEXT_DIFF });
+    await runAction(deps);
+
+    const related = requestBody(fetchBodies)['relatedContext'] as Array<Record<string, unknown>>;
+    expect(related).toHaveLength(1);
+    expect(related[0]).toMatchObject({
+      file: 'src/math.ts',
+      symbol: 'computeTotal',
+      relation: 'definition',
+    });
+    expect(String(related[0]?.['snippet'])).toContain('export function computeTotal');
+  });
+
+  it('skips workspace access and sends an empty slice when max-context-chars is 0', async () => {
+    const listSourceFiles = vi.fn(() =>
+      Promise.reject(new Error('must not be called when context is disabled')),
+    );
+    const workspaceReader: WorkspaceReader = {
+      readFile: vi.fn(() => Promise.resolve(null)),
+      listSourceFiles,
+    };
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader,
+      getInput: (name) => (name === 'max-context-chars' ? '0' : (INPUTS[name] ?? '')),
+    });
+    await runAction(deps);
+
+    expect(listSourceFiles).not.toHaveBeenCalled();
+    expect(requestBody(fetchBodies)['relatedContext']).toEqual([]);
+  });
+
+  it('respects max-total-chars by closing the context budget', async () => {
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      getInput: (name) => (name === 'max-total-chars' ? '10' : (INPUTS[name] ?? '')),
+    });
+    await runAction(deps);
+
+    expect(requestBody(fetchBodies)['relatedContext']).toEqual([]);
+  });
+
+  it('degrades to an empty slice and warns when the workspace reader fails', async () => {
+    const workspaceReader: WorkspaceReader = {
+      readFile: () => Promise.resolve(null),
+      listSourceFiles: () => Promise.reject(new Error('workspace unavailable')),
+    };
+    const { deps, failures, fetchBodies } = makeDeps({ diff: CONTEXT_DIFF, workspaceReader });
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('completed');
+    expect(failures).toHaveLength(0);
+    expect(deps.warning).toHaveBeenCalledWith(
+      expect.stringContaining('[CONTEXT_BUDGET] related context skipped'),
+    );
+    expect(requestBody(fetchBodies)['relatedContext']).toEqual([]);
+  });
+
+  it('reports context counters in the review summary', async () => {
+    const { deps, summaries } = makeDeps({ diff: CONTEXT_DIFF });
+    await runAction(deps);
+
+    expect(summaries.join('\n')).toContain('- Context: 1 snippets / ');
+  });
+});
+
+describe('gitlab provider integration', () => {
+  const GITLAB_INPUTS: Record<string, string> = {
+    ...INPUTS,
+    'github-token': '',
+    'gitlab-token': 'glpat-secret-token-789',
+  };
+  const GITLAB_ENV = {
+    GITLAB_CI: 'true',
+    CI_PROJECT_PATH: 'group/subgroup/project',
+    CI_MERGE_REQUEST_IID: '7',
+    CI_MERGE_REQUEST_DIFF_BASE_SHA: 'c'.repeat(40),
+    CI_COMMIT_SHA: 'd'.repeat(40),
+    CI_PROJECT_DIR: '/workspace',
+  } as const;
+
+  function gitlabDeps(env: Record<string, string> = { ...GITLAB_ENV }) {
+    const git = makeGitProvider();
+    const { deps, fetchBodies, summaries } = makeDeps({
+      gitProvider: git.provider,
+      env,
+      getInput: (name: string) => GITLAB_INPUTS[name] ?? '',
+    });
+    return { deps, git, fetchBodies, summaries };
+  }
+
+  it('resolves context, requests provider=gitlab and publishes through the adapter', async () => {
+    const { deps, git, fetchBodies, summaries } = gitlabDeps();
+
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('completed');
+    expect(git.readThreads).toHaveBeenCalledWith({ owner: 'group/subgroup', repo: 'project', number: 7 });
+    const body = JSON.parse(fetchBodies[0] ?? '{}') as Record<string, unknown>;
+    expect(body['provider']).toBe('gitlab');
+    expect(body['repoSlug']).toBe('group/subgroup/project');
+    expect(body['prNumber']).toBe(7);
+    expect(body['baseSha']).toBe('c'.repeat(40));
+    expect(body['headSha']).toBe('d'.repeat(40));
+    expect(summaries.join('\n')).toContain('- Provider: GitLab');
+  });
+
+  it('masks the gitlab-token and fails cleanly when CI SHAs are missing', async () => {
+    const { deps } = gitlabDeps({
+      GITLAB_CI: 'true',
+      CI_PROJECT_PATH: 'group/project',
+      CI_MERGE_REQUEST_IID: '7',
+      CI_COMMIT_SHA: 'd'.repeat(40),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(deps.setSecret).toHaveBeenCalledWith('glpat-secret-token-789');
+  });
+});
+

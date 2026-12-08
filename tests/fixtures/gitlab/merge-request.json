@@ -1,0 +1,8 @@
+{
+  "iid": 5,
+  "diff_refs": {
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "start_sha": null
+  }
+}

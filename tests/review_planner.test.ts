@@ -1,0 +1,326 @@
+import { describe, expect, it } from 'vitest';
+import { buildReviewBody, planReview, type PlannerInput } from '../src/domain/review_planner';
+import type { DiffFile, ExistingThread, Finding } from '../src/domain/models';
+
+function diffFile(path: string, validNewLines: readonly number[]): DiffFile {
+  return {
+    path,
+    isBinary: false,
+    isNew: false,
+    isDeleted: false,
+    isRenamed: false,
+    hunks: [],
+    validNewLines: new Set(validNewLines),
+    tier: 'source',
+    rawText: '',
+  };
+}
+
+function finding(overrides: Partial<Finding> & { fingerprint: string }): Finding {
+  return {
+    severity: 'HIGH',
+    file: 'src/app.ts',
+    line: 10,
+    title: 'SQL injection',
+    active: true,
+    ...overrides,
+  };
+}
+
+function thread(overrides: Partial<ExistingThread> & { fingerprint: string }): ExistingThread {
+  return {
+    resolved: false,
+    bodySummary: 'bot finding',
+    file: 'src/app.ts',
+    line: 10,
+    ...overrides,
+  };
+}
+
+function baseInput(overrides: Partial<PlannerInput> = {}): PlannerInput {
+  return {
+    findings: [],
+    existingThreads: [],
+    files: [diffFile('src/app.ts', [10, 11, 12])],
+    maxInlineComments: 20,
+    autoResolve: true,
+    failOn: 'high',
+    headSha: 'abc1234def5678',
+    ...overrides,
+  };
+}
+
+describe('planReview classification', () => {
+  it('posts an inline comment for an active finding on a valid new line', () => {
+    const plan = planReview(baseInput({ findings: [finding({ fingerprint: 'fp-1' })] }));
+
+    expect(plan.inlineComments).toHaveLength(1);
+    const [comment] = plan.inlineComments;
+    expect(comment).toMatchObject({ path: 'src/app.ts', line: 10, side: 'RIGHT', fingerprint: 'fp-1' });
+    expect(comment?.body).toContain('<!-- rca-finding: fp-1 -->');
+    expect(plan.hasChanges).toBe(true);
+  });
+
+  it('skips an active finding that already has an open thread with the same fingerprint', () => {
+    const plan = planReview(
+      baseInput({
+        findings: [finding({ fingerprint: 'fp-1' })],
+        existingThreads: [thread({ fingerprint: 'fp-1' })],
+      }),
+    );
+
+    expect(plan.inlineComments).toEqual([]);
+    expect(plan.duplicatesSkipped).toEqual(['fp-1']);
+    expect(plan.hasChanges).toBe(false);
+  });
+
+  it('re-posts a finding whose previous thread was already resolved', () => {
+    const plan = planReview(
+      baseInput({
+        findings: [finding({ fingerprint: 'fp-1' })],
+        existingThreads: [thread({ fingerprint: 'fp-1', resolved: true })],
+      }),
+    );
+
+    expect(plan.inlineComments.map((c) => c.fingerprint)).toEqual(['fp-1']);
+    expect(plan.duplicatesSkipped).toEqual([]);
+  });
+
+  it('routes a line outside validNewLines to outOfDiffFindings, never inline', () => {
+    const outside = finding({ fingerprint: 'fp-out', line: 99 });
+    const plan = planReview(baseInput({ findings: [outside] }));
+
+    expect(plan.inlineComments).toEqual([]);
+    expect(plan.outOfDiffFindings).toEqual([outside]);
+    expect(plan.hasChanges).toBe(true);
+  });
+
+  it('routes a finding whose file is missing from the diff to outOfDiffFindings', () => {
+    const missing = finding({ fingerprint: 'fp-missing', file: 'src/other.ts' });
+    const plan = planReview(baseInput({ findings: [missing] }));
+
+    expect(plan.inlineComments).toEqual([]);
+    expect(plan.outOfDiffFindings).toEqual([missing]);
+  });
+
+  it('routes a finding without file or line to outOfDiffFindings', () => {
+    const general: Finding = {
+      fingerprint: 'fp-general',
+      severity: 'HIGH',
+      title: 'General finding',
+      active: true,
+    };
+    const plan = planReview(baseInput({ findings: [general] }));
+
+    expect(plan.outOfDiffFindings).toEqual([general]);
+  });
+
+  it('moves findings beyond maxInlineComments to overflowToSummary', () => {
+    const plan = planReview(
+      baseInput({
+        findings: [
+          finding({ fingerprint: 'fp-a', line: 10 }),
+          finding({ fingerprint: 'fp-b', line: 11 }),
+          finding({ fingerprint: 'fp-c', line: 12 }),
+        ],
+        maxInlineComments: 2,
+      }),
+    );
+
+    expect(plan.inlineComments.map((c) => c.fingerprint)).toEqual(['fp-a', 'fp-b']);
+    expect(plan.overflowToSummary).toEqual(['fp-c']);
+    // TechSpec §3.2: overflow findings also go into the review body.
+    expect(plan.outOfDiffFindings.map((f) => f.fingerprint)).toEqual(['fp-c']);
+    expect(plan.hasChanges).toBe(true);
+  });
+
+  it('keeps the first occurrence when a fingerprint repeats in the analysis', () => {
+    const plan = planReview(
+      baseInput({
+        findings: [finding({ fingerprint: 'fp-1', line: 10 }), finding({ fingerprint: 'fp-1', line: 11 })],
+      }),
+    );
+
+    expect(plan.inlineComments).toHaveLength(1);
+    expect(plan.inlineComments[0]?.line).toBe(10);
+  });
+
+  it('ignores inactive findings when posting inline comments', () => {
+    const plan = planReview(baseInput({ findings: [finding({ fingerprint: 'fp-1', active: false })] }));
+
+    expect(plan.inlineComments).toEqual([]);
+    expect(plan.outOfDiffFindings).toEqual([]);
+    expect(plan.hasChanges).toBe(false);
+  });
+});
+
+describe('planReview auto-resolve', () => {
+  it('resolves an open thread whose finding is no longer active when autoResolve is on', () => {
+    const stale = thread({ fingerprint: 'fp-gone' });
+    const plan = planReview(baseInput({ existingThreads: [stale], autoResolve: true }));
+
+    expect(plan.toResolve).toEqual([stale]);
+    expect(plan.hasChanges).toBe(true);
+  });
+
+  it('resolves an open thread whose finding is inactive when autoResolve is on', () => {
+    const stale = thread({ fingerprint: 'fp-1' });
+    const plan = planReview(
+      baseInput({ findings: [finding({ fingerprint: 'fp-1', active: false })], existingThreads: [stale] }),
+    );
+
+    expect(plan.toResolve).toEqual([stale]);
+  });
+
+  it('keeps open threads untouched when autoResolve is off', () => {
+    const plan = planReview(
+      baseInput({ existingThreads: [thread({ fingerprint: 'fp-gone' })], autoResolve: false }),
+    );
+
+    expect(plan.toResolve).toEqual([]);
+    expect(plan.hasChanges).toBe(false);
+  });
+
+  it('never resolves a thread that is already resolved', () => {
+    const plan = planReview(
+      baseInput({ existingThreads: [thread({ fingerprint: 'fp-gone', resolved: true })], autoResolve: true }),
+    );
+
+    expect(plan.toResolve).toEqual([]);
+  });
+});
+
+describe('planReview verdict', () => {
+  it('requests changes when an active finding reaches the fail-on threshold', () => {
+    const plan = planReview(
+      baseInput({ findings: [finding({ fingerprint: 'fp-1', severity: 'HIGH' })], failOn: 'high' }),
+    );
+
+    expect(plan.decision).toBe('REQUEST_CHANGES');
+  });
+
+  it('comments when active findings exist but all sit below the threshold', () => {
+    const plan = planReview(
+      baseInput({ findings: [finding({ fingerprint: 'fp-1', severity: 'LOW' })], failOn: 'high' }),
+    );
+
+    expect(plan.decision).toBe('COMMENT');
+  });
+
+  it('approves when there are no active findings', () => {
+    const plan = planReview(baseInput({ findings: [finding({ fingerprint: 'fp-1', active: false })] }));
+
+    expect(plan.decision).toBe('APPROVE');
+  });
+
+  it('never requests changes when failOn is none, even for critical findings', () => {
+    const plan = planReview(
+      baseInput({ findings: [finding({ fingerprint: 'fp-1', severity: 'CRITICAL' })], failOn: 'none' }),
+    );
+
+    expect(plan.decision).toBe('COMMENT');
+  });
+
+  it('counts duplicates toward the verdict because they are still active', () => {
+    const plan = planReview(
+      baseInput({
+        findings: [finding({ fingerprint: 'fp-1', severity: 'CRITICAL' })],
+        existingThreads: [thread({ fingerprint: 'fp-1' })],
+        failOn: 'critical',
+      }),
+    );
+
+    expect(plan.inlineComments).toEqual([]);
+    expect(plan.decision).toBe('REQUEST_CHANGES');
+  });
+});
+
+describe('planReview idempotency', () => {
+  it('reports hasChanges=false on an identical re-run with open threads and no new findings', () => {
+    const input = baseInput({
+      findings: [finding({ fingerprint: 'fp-1' })],
+      existingThreads: [thread({ fingerprint: 'fp-1' })],
+    });
+
+    const plan = planReview(input);
+
+    expect(plan.inlineComments).toEqual([]);
+    expect(plan.toResolve).toEqual([]);
+    expect(plan.hasChanges).toBe(false);
+  });
+
+  it('is deterministic: identical input yields an identical plan', () => {
+    const input = baseInput({
+      findings: [
+        finding({ fingerprint: 'fp-a', line: 10 }),
+        finding({ fingerprint: 'fp-b', line: 99 }),
+        finding({ fingerprint: 'fp-c', line: 11 }),
+      ],
+      existingThreads: [thread({ fingerprint: 'fp-z' })],
+    });
+
+    expect(planReview(input)).toEqual(planReview(input));
+  });
+
+  it('does not mutate its input', () => {
+    const findings = [finding({ fingerprint: 'fp-1' })];
+    const threads = [thread({ fingerprint: 'fp-gone' })];
+    const snapshot = JSON.stringify({ findings, threads });
+
+    planReview(baseInput({ findings, existingThreads: threads }));
+
+    expect(JSON.stringify({ findings, threads })).toBe(snapshot);
+  });
+});
+
+describe('buildReviewBody', () => {
+  it('includes each finding with its hidden fingerprint anchor', () => {
+    const body = buildReviewBody([finding({ fingerprint: 'fp-out', line: 99, description: 'Attack vector' })]);
+
+    expect(body).toContain('SQL injection');
+    expect(body).toContain('Attack vector');
+    expect(body).toContain('<!-- rca-finding: fp-out -->');
+  });
+
+  it('appends the analysis footer and strips unsafe characters from the uuid', () => {
+    const body = buildReviewBody([finding({ fingerprint: 'fp-1' })], 'uuid-1234<script>');
+
+    expect(body).toContain('_Analysis: uuid-1234script_');
+  });
+
+  it('stays below 60,000 characters even with very large findings', () => {
+    const huge = 'x'.repeat(5_000);
+    const findings = Array.from({ length: 500 }, (_, index) =>
+      finding({ fingerprint: `fp-${index}`, description: huge, recommendation: huge }),
+    );
+
+    const body = buildReviewBody(findings, 'a'.repeat(500));
+
+    expect(body.length).toBeLessThan(60_000);
+    expect(body).toContain('additional finding(s) omitted');
+  });
+
+  it('is deterministic for identical input', () => {
+    const findings = [finding({ fingerprint: 'fp-1' }), finding({ fingerprint: 'fp-2', line: 99 })];
+
+    expect(buildReviewBody(findings, 'uuid-1')).toBe(buildReviewBody(findings, 'uuid-1'));
+  });
+});
+
+describe('planReview overflow', () => {
+  it('does not flag hasChanges when the only pending output is overflow to the summary', () => {
+    const plan = planReview(
+      baseInput({
+        files: [diffFile('src/a.ts', [1])],
+        findings: [finding({ fingerprint: 'fp-over', file: 'src/a.ts', line: 1 })],
+        existingThreads: [],
+        maxInlineComments: 0,
+      }),
+    );
+
+    expect(plan.overflowToSummary).toEqual(['fp-over']);
+    expect(plan.inlineComments).toEqual([]);
+    expect(plan.outOfDiffFindings.map((f) => f.fingerprint)).toEqual(['fp-over']);
+    expect(plan.hasChanges).toBe(false);
+  });
+});
