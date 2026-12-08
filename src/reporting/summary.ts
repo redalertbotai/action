@@ -1,4 +1,4 @@
-import type { Finding, NewReviewDecision, Severity } from '../domain/models.js';
+import type { Finding, GitProviderName, NewReviewDecision, Severity } from '../domain/models.js';
 
 /** Counters describing how a review run was published. All optional; omitted rows are not rendered. */
 export interface PublishMetrics {
@@ -19,6 +19,8 @@ export interface SummaryInput {
   readonly excludedFiles: readonly string[];
   readonly truncatedFiles: readonly string[];
   readonly skippedEmptyDiff: boolean;
+  /** Git hosting provider the review was published to. Rendered as a display label; omitted when unknown. */
+  readonly provider?: GitProviderName | undefined;
   /** Findings routed to the review body because they fall outside the diff. */
   readonly outOfDiffFindings?: readonly Finding[] | undefined;
   /** Publication counters produced by the review planner and provider outcome. */
@@ -30,6 +32,18 @@ export interface SummaryInput {
 }
 
 const SEVERITY_ORDER: readonly Severity[] = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
+
+/** Maps the provider name to its display label used in the summary header. */
+function providerDisplayName(provider: GitProviderName | undefined): string | undefined {
+  switch (provider) {
+    case 'github':
+      return 'GitHub';
+    case 'gitlab':
+      return 'GitLab';
+    default:
+      return undefined;
+  }
+}
 const MAX_LISTED_FILES = 50;
 
 /** Counts active findings per severity. Inactive findings are ignored. */
@@ -73,6 +87,10 @@ function fileSection(title: string, files: readonly string[]): string[] {
 /** Renders a deterministic markdown summary. Contains only counts and file names, never diff content. */
 export function renderSummary(input: SummaryInput): string {
   const lines: string[] = ['## Red Alert Bot review', ''];
+  const providerLabel = providerDisplayName(input.provider);
+  if (providerLabel !== undefined) {
+    lines.push(`- Provider: ${providerLabel}`);
+  }
 
   if (input.skippedEmptyDiff) {
     lines.push('No reviewable changes were found. The analysis API was not called.', '');

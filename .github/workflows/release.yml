@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run verify/attest only; never move the v1 tag"
+        type: boolean
+        default: true
+      tag:
+        description: "Release tag (e.g. v1.0.0 or v1.0.0-alpha.1)"
+        type: string
+        required: false
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify build and dist sync
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+      - name: Build and verify dist drift
+        run: |
+          npm run build
+          git diff --exit-code dist/
+
+      - name: Syntax-check bundle
+        run: node --check dist/index.js
+
+  attest:
+    name: Attest build provenance
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build bundle
+        run: npm run build
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: |
+            dist/index.js
+            action.yml
+
+  retag:
+    name: Move floating v1 tag
+    needs: [verify, attest]
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false && github.event.inputs.tag != '' && startsWith(github.event.inputs.tag, 'v') && !contains(github.event.inputs.tag, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate stable tag
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Tag '$RELEASE_TAG' is not a stable vX.Y.Z tag; refusing to move v1."
+            exit 1
+          fi
+
+      - name: Move and push v1
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          git fetch --tags --force
+          git tag -f v1 "$RELEASE_TAG"
+          git push --force origin v1

@@ -125,12 +125,13 @@ function jsonResponse(body: unknown): Response {
 }
 
 function makeDeps(
-  overrides: Partial<ActionDeps> & {
+  overrides: Partial<Omit<ActionDeps, 'gitProvider'>> & {
     fetchBody?: unknown;
     diff?: string;
     gitProvider?: GitProviderAdapter;
   } = {},
 ) {
+  const { fetchBody = { analysisUuid: 'uuid-1', status: 'COMPLETED', findings: [] }, diff = DIFF, gitProvider: providerOverride, ...rest } = overrides;
   const outputs: Record<string, string> = {};
   const failures: string[] = [];
   const infos: string[] = [];
@@ -138,7 +139,7 @@ function makeDeps(
   const fetchCalls: string[] = [];
   const fetchBodies: string[] = [];
   const diffSource: DiffSource = {
-    getDiff: vi.fn(() => Promise.resolve(overrides.diff ?? DIFF)),
+    getDiff: vi.fn(() => Promise.resolve(diff)),
   };
   const fetch: FetchLike = (url, init) => {
     fetchCalls.push(url);
@@ -146,10 +147,11 @@ function makeDeps(
       fetchBodies.push(init.body);
     }
     return Promise.resolve(
-      jsonResponse(overrides.fetchBody ?? { analysisUuid: 'uuid-1', status: 'COMPLETED', findings: [] }),
+      jsonResponse(fetchBody),
     );
   };
   const files: Record<string, string> = { [EVENT_PATH]: JSON.stringify(EVENT) };
+  const adapter = providerOverride ?? makeGitProvider().provider;
   const deps: ActionDeps = {
     env: {
       GITHUB_REPOSITORY: 'acme/app',
@@ -176,9 +178,9 @@ function makeDeps(
     diffSource,
     fetch,
     clock: instantClock,
-    gitProvider: overrides.gitProvider ?? makeGitProvider().provider,
+    gitProvider: () => Promise.resolve(adapter),
     workspaceReader: new InMemoryWorkspaceReader(WORKSPACE_FILES),
-    ...overrides,
+    ...rest,
   };
   return { deps, outputs, failures, summaries, fetchCalls, fetchBodies, diffSource };
 }
@@ -287,6 +289,20 @@ describe('runAction', () => {
 
     expect(setSecret).toHaveBeenCalledWith(SAAS_KEY);
     expect(setSecret).toHaveBeenCalledWith(GH_TOKEN);
+  });
+
+  it('masks secrets before config validation can fail (D4 ordering)', async () => {
+    const { deps, failures } = makeDeps();
+    deps.getInput = (name) =>
+      name === 'fail-on' ? 'not-a-level' : (INPUTS[name] ?? '');
+    const setSecret = deps.setSecret;
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(setSecret).toHaveBeenCalledWith(SAAS_KEY);
+    expect(setSecret).toHaveBeenCalledWith(GH_TOKEN);
+    expect(failures.join('\n')).not.toContain(SAAS_KEY);
+    expect(failures.join('\n')).not.toContain(GH_TOKEN);
   });
 
   it('reports a missing pull request number without calling the API', async () => {
@@ -565,3 +581,60 @@ describe('related context integration', () => {
     expect(summaries.join('\n')).toContain('- Context: 1 snippets / ');
   });
 });
+
+describe('gitlab provider integration', () => {
+  const GITLAB_INPUTS: Record<string, string> = {
+    ...INPUTS,
+    'github-token': '',
+    'gitlab-token': 'glpat-secret-token-789',
+  };
+  const GITLAB_ENV = {
+    GITLAB_CI: 'true',
+    CI_PROJECT_PATH: 'group/subgroup/project',
+    CI_MERGE_REQUEST_IID: '7',
+    CI_MERGE_REQUEST_DIFF_BASE_SHA: 'c'.repeat(40),
+    CI_COMMIT_SHA: 'd'.repeat(40),
+    CI_PROJECT_DIR: '/workspace',
+  } as const;
+
+  function gitlabDeps(env: Record<string, string> = { ...GITLAB_ENV }) {
+    const git = makeGitProvider();
+    const { deps, fetchBodies, summaries } = makeDeps({
+      gitProvider: git.provider,
+      env,
+      getInput: (name: string) => GITLAB_INPUTS[name] ?? '',
+    });
+    return { deps, git, fetchBodies, summaries };
+  }
+
+  it('resolves context, requests provider=gitlab and publishes through the adapter', async () => {
+    const { deps, git, fetchBodies, summaries } = gitlabDeps();
+
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('completed');
+    expect(git.readThreads).toHaveBeenCalledWith({ owner: 'group/subgroup', repo: 'project', number: 7 });
+    const body = JSON.parse(fetchBodies[0] ?? '{}') as Record<string, unknown>;
+    expect(body['provider']).toBe('gitlab');
+    expect(body['repoSlug']).toBe('group/subgroup/project');
+    expect(body['prNumber']).toBe(7);
+    expect(body['baseSha']).toBe('c'.repeat(40));
+    expect(body['headSha']).toBe('d'.repeat(40));
+    expect(summaries.join('\n')).toContain('- Provider: GitLab');
+  });
+
+  it('masks the gitlab-token and fails cleanly when CI SHAs are missing', async () => {
+    const { deps } = gitlabDeps({
+      GITLAB_CI: 'true',
+      CI_PROJECT_PATH: 'group/project',
+      CI_MERGE_REQUEST_IID: '7',
+      CI_COMMIT_SHA: 'd'.repeat(40),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(deps.setSecret).toHaveBeenCalledWith('glpat-secret-token-789');
+  });
+});
+

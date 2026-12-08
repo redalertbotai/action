@@ -4,12 +4,26 @@
  * Error messages name inputs but never echo their values (secrets or URLs with credentials).
  */
 import { ActionError, ActionErrorCode } from '../domain/errors';
-import type { ActionConfig, FailOn, LlmOverride } from '../domain/models';
+import type {
+  ActionConfig,
+  FailOn,
+  GitLabAuthMode,
+  GitProviderName,
+  LlmOverride,
+} from '../domain/models';
 
 /** Raw string inputs as read from the runner (`core.getInput`). Unset inputs arrive as `undefined` or `''`. */
 export interface RawInputs {
   readonly saasApiKey: string;
+  /** Required only when the detected provider is `github`. Typed as `string` for runner compatibility; blank is rejected by `parseConfig`. */
   readonly githubToken: string;
+  /** Required only when the detected provider is `gitlab`. */
+  readonly gitlabToken?: string;
+  /** GitLab API base URL. Resolved by the runner layer (input, then `CI_API_V4_URL`) before parsing. */
+  readonly gitlabUrl?: string;
+  readonly gitlabAuth?: string;
+  /** Raw `provider` input (`auto`, `github` or `gitlab`). Resolved by the runner before `parseConfig`. */
+  readonly provider?: string;
   readonly failOn?: string;
   readonly apiUrl?: string;
   readonly maxDiffChars?: string;
@@ -31,6 +45,9 @@ const DEFAULT_MAX_CONTEXT_CHARS = 100_000;
 const DEFAULT_MAX_INLINE_COMMENTS = 25;
 const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;
+const DEFAULT_GITLAB_URL = 'https://gitlab.com/api/v4';
+const DEFAULT_GITLAB_AUTH: GitLabAuthMode = 'private-token';
+const GITLAB_AUTH_MODES: readonly GitLabAuthMode[] = ['private-token', 'job-token'];
 const MAX_RUNNER_BUDGET_CHARS = 2_000_000;
 const FAIL_ON_VALUES: readonly FailOn[] = ['critical', 'high', 'medium', 'low', 'none'];
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
@@ -173,10 +190,50 @@ function parseByok(raw: RawInputs): LlmOverride | undefined {
   };
 }
 
-/** Validates raw Action inputs, applies defaults and returns an immutable `ActionConfig`. Pure. */
-export function parseConfig(raw: RawInputs): ActionConfig {
+function isGitLabAuthMode(value: string): value is GitLabAuthMode {
+  return (GITLAB_AUTH_MODES as readonly string[]).includes(value);
+}
+
+/** `gitlab-auth`: absent or blank yields `private-token`; any value other than the two modes is rejected. */
+function parseGitLabAuth(value: string | undefined): GitLabAuthMode {
+  const normalized = normalize(value)?.toLowerCase();
+  if (normalized === undefined) {
+    return DEFAULT_GITLAB_AUTH;
+  }
+  if (!isGitLabAuthMode(normalized)) {
+    throw invalidInput(`gitlab-auth must be one of: ${GITLAB_AUTH_MODES.join(', ')}`);
+  }
+  return normalized;
+}
+
+/**
+ * Resolves the token and GitLab settings for the detected provider only.
+ * GitHub requires `github-token`; GitLab requires `gitlab-token` and a validated `gitlab-url`/`gitlab-auth`.
+ */
+function parseProviderConfig(
+  raw: RawInputs,
+  provider: GitProviderName,
+): Pick<ActionConfig, 'githubToken' | 'gitlabToken' | 'gitlabUrl' | 'gitlabAuth'> {
+  if (provider === 'github') {
+    return { githubToken: requireValue(raw.githubToken, 'github-token') };
+  }
+  const gitlabToken = requireValue(raw.gitlabToken, 'gitlab-token');
+  const gitlabUrl = ensureHttps(
+    normalize(raw.gitlabUrl) ?? DEFAULT_GITLAB_URL,
+    'gitlab-url',
+  ).replace(/\/+$/, '');
+  const gitlabAuth = parseGitLabAuth(raw.gitlabAuth);
+  return { gitlabToken, gitlabUrl, gitlabAuth };
+}
+
+/**
+ * Validates raw Action inputs for the already-detected `provider`, applies defaults and returns an
+ * immutable `ActionConfig`. Pure: never reads the environment. `provider` defaults to `github` so
+ * single-argument callers keep working until the runner passes the detected provider explicitly.
+ */
+export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'): ActionConfig {
   const saasApiKey = requireValue(raw.saasApiKey, 'saas-api-key');
-  const githubToken = requireValue(raw.githubToken, 'github-token');
+  const providerConfig = parseProviderConfig(raw, provider);
   const failOn = parseFailOn(raw.failOn);
   const apiUrl = ensureHttps(normalize(raw.apiUrl) ?? DEFAULT_API_URL, 'api-url');
   const maxDiffChars = parsePositiveInt(
@@ -213,7 +270,8 @@ export function parseConfig(raw: RawInputs): ActionConfig {
 
   return {
     saasApiKey,
-    githubToken,
+    provider,
+    ...providerConfig,
     failOn,
     apiUrl,
     maxDiffChars,

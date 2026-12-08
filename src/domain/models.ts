@@ -91,7 +91,7 @@ export interface ReviewPlan {
 export interface PublishOutcome {
   readonly posted: boolean;
   readonly degraded: boolean;
-  readonly reason?: 'forbidden' | 'not-allowed-approve';
+  readonly reason?: 'forbidden' | 'not-allowed-approve' | 'not-allowed-resolve' | 'position-rejected';
 }
 
 /**
@@ -166,10 +166,23 @@ export interface LlmOverride {
   readonly model: string;
 }
 
+/** Git hosting platform that owns the pull or merge request under review. */
+export type GitProviderName = 'github' | 'gitlab';
+
+/** GitLab authentication mode: project/group access token or CI job token (GitLab 16.0+). */
+export type GitLabAuthMode = 'private-token' | 'job-token';
+
 /** Validated action configuration. */
 export interface ActionConfig {
   readonly saasApiKey: string;
-  readonly githubToken: string;
+  readonly provider: GitProviderName;
+  /** GitHub token. Required when `provider` is `github`. */
+  readonly githubToken?: string;
+  /** GitLab token (access token or CI job token). Required when `provider` is `gitlab`. */
+  readonly gitlabToken?: string;
+  /** GitLab API base URL, e.g. `https://gitlab.example.com/api/v4`. */
+  readonly gitlabUrl?: string;
+  readonly gitlabAuth?: GitLabAuthMode;
   readonly failOn: FailOn;
   readonly apiUrl: string;
   readonly maxDiffChars: number;
@@ -207,7 +220,7 @@ export interface RelatedContextItem {
 
 /** Body sent to `POST /v1/analyses/pr`. Field names mirror the API DTO. */
 export interface AnalysisRequest {
-  readonly provider: 'github';
+  readonly provider: GitProviderName;
   readonly repoSlug: string;
   readonly prNumber: number;
   readonly headSha: string;
