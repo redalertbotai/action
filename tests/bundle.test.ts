@@ -9,7 +9,7 @@ import { parseConfig, type RawInputs } from '../src/inputs/config';
 
 const REPO_ROOT = process.cwd();
 const BUNDLE_PATH = join(REPO_ROOT, 'dist', 'index.js');
-const ENTRY_PATH = join(REPO_ROOT, 'src', 'main.ts');
+const ENTRY_PATH = join(REPO_ROOT, 'src', 'index.ts');
 
 const BUNDLE = readFileSyncSafe();
 const BUNDLE_TEXT = BUNDLE ?? '';
@@ -122,6 +122,25 @@ describe('dist/index.js bundle', () => {
     expect(() =>
       execFileSync(process.execPath, ['--check', BUNDLE_PATH], { stdio: 'ignore' }),
     ).not.toThrow();
+  });
+
+  it('invokes the action entrypoint and fails closed without inputs', () => {
+    let exitCode = 0;
+    try {
+      execFileSync(process.execPath, [BUNDLE_PATH], {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          'INPUT_SAAS-API-KEY': '',
+          'INPUT_GITHUB-TOKEN': '',
+          GITHUB_EVENT_PATH: join(REPO_ROOT, 'missing-event.json'),
+        },
+        stdio: 'ignore',
+      });
+    } catch (error) {
+      exitCode = (error as { status?: number }).status ?? 1;
+    }
+    expect(exitCode).not.toBe(0);
   });
 
   it('only requires Node builtins (self-contained, no missing packages)', () => {
