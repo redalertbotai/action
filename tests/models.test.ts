@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   computeHighestSeverity,
   rank,
+  type AnalysisExistingThread,
+  type AnalysisRelatedContextItem,
   type AnalysisRequest,
   type ContextRelation,
   type Finding,
@@ -57,7 +59,7 @@ describe('RelatedContextItem', () => {
     snippet: 'export function findUser(id: string) {}',
   };
 
-  it('serializes exactly the six contract fields', () => {
+  it('keeps the internal slicer fields', () => {
     expect(Object.keys(JSON.parse(JSON.stringify(item)) as Record<string, unknown>).sort()).toEqual(
       ['endLine', 'file', 'relation', 'snippet', 'startLine', 'symbol'].sort(),
     );
@@ -71,33 +73,72 @@ describe('RelatedContextItem', () => {
   });
 });
 
-describe('AnalysisRequest.relatedContext', () => {
-  const base: Omit<AnalysisRequest, 'relatedContext'> = {
-    provider: 'github',
-    repoSlug: 'owner/repo',
-    prNumber: 1,
-    headSha: 'a'.repeat(40),
-    baseSha: 'b'.repeat(40),
-    filteredDiff: '',
-    existingThreads: [],
+describe('AnalysisRelatedContextItem', () => {
+  const item: AnalysisRelatedContextItem = {
+    filePath: 'src/service/user.ts',
+    symbol: 'findUser',
+    startLine: 10,
+    content: 'export function findUser(id: string) {}',
   };
 
-  it('compiles with an empty array', () => {
-    const request: AnalysisRequest = { ...base, relatedContext: [] };
+  it('serializes exactly the four API contract fields', () => {
+    expect(Object.keys(JSON.parse(JSON.stringify(item)) as Record<string, unknown>).sort()).toEqual(
+      ['content', 'filePath', 'startLine', 'symbol'].sort(),
+    );
+  });
+});
+
+describe('AnalysisExistingThread', () => {
+  const thread: AnalysisExistingThread = {
+    fingerprint: 'fp-1',
+    filePath: 'src/service/user.ts',
+    ruleId: 'SEC-SQLI',
+    status: 'UNRESOLVED',
+    developerReply: 'Will fix.',
+  };
+
+  it('serializes exactly the five API contract fields', () => {
+    expect(Object.keys(JSON.parse(JSON.stringify(thread)) as Record<string, unknown>).sort()).toEqual(
+      ['developerReply', 'filePath', 'fingerprint', 'ruleId', 'status'].sort(),
+    );
+  });
+});
+
+describe('AnalysisRequest', () => {
+  const base: Omit<AnalysisRequest, 'relatedContext' | 'existingThreads'> = {
+    provider: 'GITHUB',
+    repoSlug: 'owner/repo',
+    prNumber: 1,
+    commitSha: 'a'.repeat(40),
+    filteredDiff: '',
+  };
+
+  it('compiles with empty arrays', () => {
+    const request: AnalysisRequest = { ...base, relatedContext: [], existingThreads: [] };
     expect(request.relatedContext).toEqual([]);
+    expect(request.existingThreads).toEqual([]);
   });
 
-  it('compiles with a typed array of RelatedContextItem', () => {
-    const item: RelatedContextItem = {
-      file: 'a.ts',
-      startLine: 1,
-      endLine: 2,
+  it('compiles with typed wire items', () => {
+    const item: AnalysisRelatedContextItem = {
+      filePath: 'a.ts',
       symbol: 'a',
-      relation: 'caller',
-      snippet: 'x',
+      startLine: 1,
+      content: 'x',
     };
-    const request: AnalysisRequest = { ...base, relatedContext: [item] };
+    const thread: AnalysisExistingThread = {
+      fingerprint: 'fp-1',
+      filePath: 'a.ts',
+      ruleId: 'SEC-OTHER',
+      status: 'RESOLVED',
+    };
+    const request: AnalysisRequest = {
+      ...base,
+      relatedContext: [item],
+      existingThreads: [thread],
+    };
     expect(request.relatedContext[0]?.symbol).toBe('a');
+    expect(request.existingThreads[0]?.status).toBe('RESOLVED');
   });
 });
 

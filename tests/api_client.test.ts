@@ -50,11 +50,10 @@ function json(status: number, body: unknown): Response {
 const silentLogger: Logger = { info: vi.fn(), warn: vi.fn() };
 
 const request: AnalysisRequest = {
-  provider: 'github',
+  provider: 'GITHUB',
   repoSlug: 'acme/app',
   prNumber: 7,
-  headSha: 'b'.repeat(40),
-  baseSha: 'a'.repeat(40),
+  commitSha: 'b'.repeat(40),
   filteredDiff: 'diff --git a/x b/x\n',
   relatedContext: [],
   existingThreads: [],

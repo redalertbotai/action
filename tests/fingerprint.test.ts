@@ -5,6 +5,7 @@ import {
   formatFindingMarker,
   isBotComment,
   isSummaryComment,
+  parseFindingMarkers,
   parseFingerprint,
   parseFingerprints,
 } from '../src/domain/fingerprint';
@@ -85,9 +86,39 @@ describe('parseFingerprints', () => {
   });
 });
 
+describe('parseFindingMarkers', () => {
+  it('parses the fingerprint and ruleId from a new marker', () => {
+    expect(parseFindingMarkers('<!-- rca-finding: fp-1 ruleId=SEC-SQLI -->')).toEqual([
+      { fingerprint: 'fp-1', ruleId: 'SEC-SQLI' },
+    ]);
+  });
+
+  it('parses a legacy marker without ruleId', () => {
+    expect(parseFindingMarkers('<!-- rca-finding: fp-1 -->')).toEqual([{ fingerprint: 'fp-1' }]);
+  });
+
+  it('prefers a later ruleId when the first marker for a fingerprint omits it', () => {
+    const body = '<!-- rca-finding: fp-1 --> x <!-- rca-finding: fp-1 ruleId=SEC-XSS -->';
+    expect(parseFindingMarkers(body)).toEqual([{ fingerprint: 'fp-1', ruleId: 'SEC-XSS' }]);
+  });
+});
+
 describe('formatFindingMarker', () => {
   it('formats a canonical marker line', () => {
     expect(formatFindingMarker('fp-42')).toBe('<!-- rca-finding: fp-42 -->');
+  });
+
+  it('persists the optional ruleId', () => {
+    expect(formatFindingMarker('fp-42', 'SEC-SQLI')).toBe(
+      '<!-- rca-finding: fp-42 ruleId=SEC-SQLI -->',
+    );
+  });
+
+  it('round-trips through parseFindingMarkers', () => {
+    const marker = formatFindingMarker('abc:DEF_123-x', 'SEC-XSS');
+    expect(parseFindingMarkers(marker)).toEqual([
+      { fingerprint: 'abc:DEF_123-x', ruleId: 'SEC-XSS' },
+    ]);
   });
 
   it('round-trips through parseFingerprint', () => {

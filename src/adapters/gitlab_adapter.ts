@@ -13,7 +13,7 @@ import {
   formatFindingMarker,
   isBotComment,
   isSummaryComment,
-  parseFingerprints,
+  parseFindingMarkers,
 } from '../domain/fingerprint';
 import type { Finding, InlineComment, PublishOutcome, ReviewPlan } from '../domain/models';
 import type { ExistingThread } from '../domain/models';
@@ -353,12 +353,13 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
     const bodySummary = summarize(firstBot.body ?? '', MAX_SUMMARY_CHARS);
 
     const result: ExistingThread[] = [];
-    for (const fingerprint of parseFingerprints(firstBot.body ?? undefined)) {
+    for (const marker of parseFindingMarkers(firstBot.body ?? undefined)) {
       result.push({
-        fingerprint,
+        fingerprint: marker.fingerprint,
         threadId: discussion.id,
         resolved,
         bodySummary,
+        ...(marker.ruleId !== undefined ? { ruleId: marker.ruleId } : {}),
         ...(typeof firstBot.id === 'number' ? { commentId: firstBot.id } : {}),
         ...(path !== undefined ? { file: path } : {}),
         ...(typeof line === 'number' ? { line } : {}),
@@ -412,7 +413,7 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
       return 'skipped';
     }
     const shortSha = headSha.slice(0, 7);
-    const body = `Resolved in commit ${shortSha}\n\n${formatFindingMarker(thread.fingerprint)}`;
+    const body = `Resolved in commit ${shortSha}\n\n${formatFindingMarker(thread.fingerprint, thread.ruleId)}`;
     const result = await this.call(pr, {
       method: 'POST',
       path: this.discussionPath(pr, thread.threadId, '/notes'),
@@ -520,7 +521,7 @@ function toFallbackEntry(finding: Finding): FallbackFinding {
   const path = finding.file ?? '';
   const line = finding.line ?? 0;
   const header = `- **[${finding.severity}] ${finding.title}**`;
-  const marker = formatFindingMarker(finding.fingerprint);
+  const marker = formatFindingMarker(finding.fingerprint, finding.ruleId);
   return { path, line, body: `${header}\n  ${marker}` };
 }
 

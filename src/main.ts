@@ -10,6 +10,8 @@ import {
   computeHighestSeverity,
   rank,
   type ActionConfig,
+  type AnalysisExistingThread,
+  type AnalysisRelatedContextItem,
   type AnalysisRequest,
   type DiffFile,
   type ExistingThread,
@@ -87,6 +89,14 @@ const OUTPUT_ANALYSIS_UUID = 'analysis-uuid';
 const OUTPUT_FINDINGS_COUNT = 'findings-count';
 const OUTPUT_HIGHEST_SEVERITY = 'highest-severity';
 const OUTPUT_REVIEW_DECISION = 'review-decision';
+const MAX_RELATED_CONTEXT_ITEMS = 30;
+const MAX_RELATED_CONTEXT_TOTAL_CHARS = 60_000;
+const MAX_RELATED_CONTEXT_ITEM_CHARS = 15_000;
+const MAX_EXISTING_THREADS = 200;
+const MAX_THREAD_FILE_PATH_CHARS = 512;
+const MAX_THREAD_RULE_ID_CHARS = 64;
+const MAX_DEVELOPER_REPLY_CHARS = 4_000;
+const UNKNOWN_THREAD_METADATA = 'UNKNOWN';
 
 /** Parses `.redalertignore` content: trims, drops blanks and `#` comments. */
 export function parseIgnorePatterns(content: string): readonly string[] {
@@ -168,23 +178,87 @@ function buildRequest(
   config: ActionConfig,
   repoSlug: string,
   prNumber: number,
-  headSha: string,
-  baseSha: string,
+  commitSha: string,
   filteredDiff: string,
   relatedContext: readonly RelatedContextItem[],
   existingThreads: readonly ExistingThread[],
 ): AnalysisRequest {
   return {
-    provider: config.provider,
+    provider: config.provider === 'github' ? 'GITHUB' : 'GITLAB',
     repoSlug,
     prNumber,
-    headSha,
-    baseSha,
+    commitSha,
     filteredDiff,
-    relatedContext: [...relatedContext],
-    existingThreads: [...existingThreads],
+    relatedContext: toAnalysisRelatedContext(relatedContext),
+    existingThreads: toAnalysisThreads(existingThreads),
     ...(config.llmOverride !== undefined ? { llmOverride: config.llmOverride } : {}),
   };
+}
+
+/** Maps internal context snippets to the API's `relatedContext[]` contract and limits. */
+export function toAnalysisRelatedContext(
+  relatedContext: readonly RelatedContextItem[],
+): AnalysisRelatedContextItem[] {
+  const result: AnalysisRelatedContextItem[] = [];
+  let totalChars = 0;
+  for (const item of relatedContext) {
+    if (result.length >= MAX_RELATED_CONTEXT_ITEMS) {
+      break;
+    }
+    const filePath = item.file.trim().slice(0, 500);
+    const symbol = item.symbol.trim().slice(0, 256);
+    const content = item.snippet.slice(0, MAX_RELATED_CONTEXT_ITEM_CHARS);
+    if (filePath.length === 0 || content.trim().length === 0) {
+      continue;
+    }
+    if (totalChars + content.length > MAX_RELATED_CONTEXT_TOTAL_CHARS) {
+      break;
+    }
+    result.push({
+      filePath,
+      ...(symbol.length > 0 ? { symbol } : {}),
+      ...(item.startLine > 0 ? { startLine: item.startLine } : {}),
+      content,
+    });
+    totalChars += content.length;
+  }
+  return result;
+}
+
+/** Maps internal threads to the API's `existingThreads[]` contract and limits. */
+export function toAnalysisThreads(threads: readonly ExistingThread[]): AnalysisExistingThread[] {
+  const result: AnalysisExistingThread[] = [];
+  for (const thread of threads) {
+    if (result.length >= MAX_EXISTING_THREADS) {
+      break;
+    }
+    const fingerprint = thread.fingerprint.trim();
+    if (fingerprint.length === 0) {
+      continue;
+    }
+    const filePath = threadMetadata(thread.file, MAX_THREAD_FILE_PATH_CHARS);
+    const ruleId = threadMetadata(thread.ruleId, MAX_THREAD_RULE_ID_CHARS);
+    const developerReply =
+      thread.developerReply === undefined
+        ? undefined
+        : thread.developerReply.slice(0, MAX_DEVELOPER_REPLY_CHARS);
+    result.push({
+      fingerprint,
+      filePath: filePath ?? UNKNOWN_THREAD_METADATA,
+      ruleId: ruleId ?? UNKNOWN_THREAD_METADATA,
+      status: thread.resolved ? 'RESOLVED' : 'UNRESOLVED',
+      ...(developerReply !== undefined ? { developerReply } : {}),
+    });
+  }
+  return result;
+}
+
+function threadMetadata(value: string | undefined, maxChars: number): string | undefined {
+  const trimmed = value?.trim();
+  if (trimmed === undefined || trimmed.length === 0) {
+    return undefined;
+  }
+  return trimmed.slice(0, maxChars);
 }
 
 function applyOutputs(
@@ -303,7 +377,6 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       `${context.owner}/${context.repo}`,
       context.prNumber,
       context.headSha,
-      context.baseSha,
       res.filteredDiff,
       slice.items,
       existingThreads,

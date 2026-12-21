@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Align `POST /v1/analyses/pr` with the API contract: uppercase `provider`, `commitSha` instead
+  of `headSha`/`baseSha`, `relatedContext[].filePath/content`, and
+  `existingThreads[].filePath/ruleId/status`.
+- Persist the finding `ruleId` in the hidden marker and carry it into `existingThreads[]`; legacy
+  comments without it send `UNKNOWN`, which satisfies the API contract and does not affect
+  fingerprint-based matching.
+
 ## [1.0.0]
 
 First public release of the Red Alert Bot CI/CD Action for GitHub Marketplace.

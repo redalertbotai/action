@@ -98,7 +98,7 @@ function buildInlineBody(finding: Finding): string {
   if (finding.recommendation !== undefined) {
     lines.push('', `Recommendation: ${truncate(finding.recommendation, MAX_FIELD_CHARS)}`);
   }
-  lines.push('', formatFindingMarker(finding.fingerprint));
+  lines.push('', formatFindingMarker(finding.fingerprint, finding.ruleId));
   return lines.join('\n');
 }
 
@@ -241,7 +241,7 @@ export function buildReviewBody(findings: readonly Finding[], summaryUuid?: stri
     if (finding.recommendation !== undefined) {
       parts.push(`  Recommendation: ${truncate(finding.recommendation, MAX_FIELD_CHARS)}`);
     }
-    parts.push(`  ${formatFindingMarker(finding.fingerprint)}`);
+    parts.push(`  ${formatFindingMarker(finding.fingerprint, finding.ruleId)}`);
     const section = parts.join('\n');
 
     const cost = section.length + 1;

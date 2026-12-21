@@ -110,6 +110,32 @@ describe('GitLabProviderAdapter.readThreads', () => {
     expect(nul).toMatchObject({ resolved: true, file: 'src/util.ts', line: 7 });
   });
 
+  it('reads the optional ruleId persisted in a newer marker', async () => {
+    const body = JSON.stringify([
+      {
+        id: 'disc-rule',
+        resolved: false,
+        notes: [
+          {
+            id: 201,
+            resolvable: true,
+            resolved: false,
+            body: '[HIGH] SQL injection\n<!-- rca-finding: fp-rule ruleId=SEC-SQLI -->',
+            position: { new_path: 'src/db.ts', new_line: 42 },
+          },
+        ],
+      },
+    ]);
+    const { fetch } = routedFetch(() => response(200, body, { 'X-Next-Page': '' }));
+    const { adapter } = makeAdapter(fetch);
+
+    const threads = await adapter.readThreads(pr);
+
+    expect(threads).toEqual([
+      expect.objectContaining({ fingerprint: 'fp-rule', ruleId: 'SEC-SQLI' }),
+    ]);
+  });
+
   it('encodes owner/repo as a project id', async () => {
     const { fetch, calls } = routedFetch(() => response(200, '[]', { 'X-Next-Page': '' }));
     const { adapter } = makeAdapter(fetch);

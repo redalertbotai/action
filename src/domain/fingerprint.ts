@@ -14,30 +14,53 @@ export const FINDING_MARKER = 'rca-finding';
 /** Name of the hidden summary anchor (`<!-- rca-summary -->`). */
 export const SUMMARY_MARKER = 'rca-summary';
 
-/** Characters allowed in a fingerprint. Anything else is stripped when formatting. */
-const FINGERPRINT_CHARSET = /[^A-Za-z0-9:_-]/g;
+/** Characters allowed in a marker value. Anything else is stripped when formatting. */
+const MARKER_VALUE_CHARSET = /[^A-Za-z0-9:_-]/g;
+
+/** Metadata parsed from one finding marker. */
+export interface FindingMarker {
+  readonly fingerprint: string;
+  readonly ruleId?: string;
+}
 
 /**
- * Returns a fresh global regex that captures every fingerprint in a body.
+ * Returns a fresh global regex that captures every finding marker in a body.
+ * The optional `ruleId` token keeps markers written by older action versions readable.
  * A new literal is built on each call so `lastIndex` is never shared between calls.
  */
 function findingMarkerPattern(): RegExp {
-  return /<!--\s*rca-finding:\s*([A-Za-z0-9:_-]+)\s*-->/g;
+  return /<!--\s*rca-finding:\s*([A-Za-z0-9:_-]+)(?:\s+ruleId=([A-Za-z0-9:_-]+))?\s*-->/g;
 }
 
-/** Collects all fingerprints in body order, without de-duplication. */
-function collectFingerprints(body: string | undefined): string[] {
+/** Collects every marker in body order, keeping the first occurrence of each fingerprint. */
+function collectMarkers(body: string | undefined): FindingMarker[] {
   if (typeof body !== 'string' || body.length === 0) {
     return [];
   }
-  const found: string[] = [];
+  const byFingerprint = new Map<string, FindingMarker>();
   for (const match of body.matchAll(findingMarkerPattern())) {
     const fingerprint = match[1];
-    if (fingerprint !== undefined) {
-      found.push(fingerprint);
+    if (fingerprint === undefined) {
+      continue;
+    }
+    const ruleId = match[2];
+    const existing = byFingerprint.get(fingerprint);
+    if (existing === undefined) {
+      byFingerprint.set(fingerprint, ruleId === undefined ? { fingerprint } : { fingerprint, ruleId });
+    } else if (existing.ruleId === undefined && ruleId !== undefined) {
+      byFingerprint.set(fingerprint, { fingerprint, ruleId });
     }
   }
-  return found;
+  return [...byFingerprint.values()];
+}
+
+/**
+ * Returns every finding marker in body order. A repeated fingerprint keeps the
+ * first occurrence, preferring a later `ruleId` when the first marker omitted it.
+ * Never throws.
+ */
+export function parseFindingMarkers(body: string | undefined): readonly FindingMarker[] {
+  return collectMarkers(body);
 }
 
 /**
@@ -45,7 +68,7 @@ function collectFingerprints(body: string | undefined): string[] {
  * finding marker is present. Never throws.
  */
 export function parseFingerprint(body: string | undefined): string | undefined {
-  return collectFingerprints(body)[0];
+  return collectMarkers(body)[0]?.fingerprint;
 }
 
 /**
@@ -54,18 +77,25 @@ export function parseFingerprint(body: string | undefined): string | undefined {
  * findings. Returns `[]` when no marker is present. Never throws.
  */
 export function parseFingerprints(body: string | undefined): readonly string[] {
-  return [...new Set(collectFingerprints(body))];
+  return collectMarkers(body).map((marker) => marker.fingerprint);
 }
 
 /**
- * Formats the hidden anchor for an inline finding comment. The fingerprint is
- * stripped to `[A-Za-z0-9:_-]` so it can never contain `>`, `<` or whitespace.
- * Without `>` the sequence `-->` cannot be produced, so the HTML comment is never
- * closed early. Never throws.
+ * Formats the hidden anchor for a finding comment. The optional `ruleId` is persisted
+ * for the next run's `existingThreads[]`, while older markers without it remain valid.
+ * Values are stripped to `[A-Za-z0-9:_-]` so they can never contain `>`, `<` or
+ * whitespace. Without `>` the sequence `-->` cannot be produced, so the HTML comment
+ * is never closed early. Never throws.
  */
-export function formatFindingMarker(fingerprint: string): string {
-  const safe = String(fingerprint ?? '').replace(FINGERPRINT_CHARSET, '');
-  return `<!-- ${FINDING_MARKER}: ${safe} -->`;
+export function formatFindingMarker(fingerprint: string, ruleId?: string): string {
+  const safeFingerprint = String(fingerprint ?? '').replace(MARKER_VALUE_CHARSET, '');
+  const safeRuleId = String(ruleId ?? '')
+    .replace(MARKER_VALUE_CHARSET, '')
+    .slice(0, 64);
+  if (safeRuleId.length === 0) {
+    return `<!-- ${FINDING_MARKER}: ${safeFingerprint} -->`;
+  }
+  return `<!-- ${FINDING_MARKER}: ${safeFingerprint} ruleId=${safeRuleId} -->`;
 }
 
 /** Returns `true` when the body carries the summary anchor `<!-- rca-summary -->`. */

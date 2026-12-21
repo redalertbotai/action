@@ -200,11 +200,10 @@ describe('dynamic payload budget contract', () => {
       maxContextChars: 0,
     });
     const request: AnalysisRequest = {
-      provider: 'github',
+      provider: 'GITHUB',
       repoSlug: 'owner/repo',
       prNumber: 1,
-      headSha: 'b'.repeat(40),
-      baseSha: 'a'.repeat(40),
+      commitSha: 'b'.repeat(40),
       filteredDiff: 'x'.repeat(11),
       relatedContext: [],
       existingThreads: [],
