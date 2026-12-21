@@ -7,7 +7,6 @@ import { collectAndFilter } from './domain/diff_filter.js';
 import { ActionError, ActionErrorCode } from './domain/errors.js';
 import type { GitProviderAdapter, PrRef } from './adapters/git_provider.js';
 import {
-  computeHighestSeverity,
   rank,
   type ActionConfig,
   type AnalysisExistingThread,
@@ -390,10 +389,9 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       );
     }
 
-    const highest =
-      analysis.highestSeverity ?? computeHighestSeverity(analysis.findings);
+    const highest = analysis.highestSeverity;
     const fails = shouldFail(highest, config.failOn);
-    const findings = analysis.findings ?? [];
+    const findings = analysis.findings;
     const plan = planReview({
       findings,
       existingThreads,

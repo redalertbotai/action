@@ -122,7 +122,7 @@ describe('ApiClient.analyze', () => {
     const result = await client.analyze(request);
 
     expect(result.status).toBe('COMPLETED');
-    expect(result.effectiveHighestSeverity).toBe('HIGH');
+    expect(result.highestSeverity).toBe('HIGH');
     expect(calls[0]?.url).toBe('https://api.redalertbot.ai/v1/analyses/pr');
     expect(calls[0]?.init.method).toBe('POST');
     const headers = calls[0]?.init.headers as Record<string, string>;
@@ -130,6 +130,119 @@ describe('ApiClient.analyze', () => {
     expect(headers['X-Request-Id']).toBe('req-123');
     expect(calls[1]?.url).toBe('https://api.redalertbot.ai/v1/analyses/uuid-1');
     expect((calls[1]?.init.headers as Record<string, string>)['X-Request-Id']).toBe('req-123');
+  });
+
+  it('maps current API items[] and treats only OPEN findings as active', async () => {
+    const { clock } = makeVirtualClock();
+    const { fetch } = makeFetch([
+      json(202, { analysisUuid: 'uuid-items', status: 'QUEUED' }),
+      json(200, {
+        analysisUuid: 'uuid-items',
+        status: 'COMPLETED',
+        findings: { critical: 1, high: 1, medium: 0, low: 0, suppressed: 1, acknowledged: 1 },
+        resultAvailable: true,
+        items: [
+          {
+            fingerprint: 'open-1',
+            severity: 'HIGH',
+            filePath: 'src/a.ts',
+            startLine: 10,
+            endLine: 12,
+            ruleId: 'SEC-SQLI',
+            title: 'SQL injection',
+            description: 'Unsanitized input',
+            recommendation: 'Use a prepared statement',
+            status: 'OPEN',
+          },
+          {
+            fingerprint: 'suppressed-1',
+            severity: 'CRITICAL',
+            filePath: 'src/b.ts',
+            startLine: 20,
+            ruleId: 'SEC-XSS',
+            title: 'XSS',
+            status: 'SUPPRESSED',
+          },
+          {
+            fingerprint: 'ack-1',
+            severity: 'LOW',
+            filePath: 'src/c.ts',
+            startLine: 30,
+            ruleId: 'SEC-OTHER',
+            title: 'Acknowledged',
+            status: 'ACKNOWLEDGED',
+          },
+        ],
+      }),
+    ]);
+    const client = makeClient(fetch, clock);
+
+    const result = await client.analyze(request);
+
+    expect(result.findings).toEqual([
+      {
+        fingerprint: 'open-1',
+        severity: 'HIGH',
+        title: 'SQL injection',
+        active: true,
+        file: 'src/a.ts',
+        line: 10,
+        ruleId: 'SEC-SQLI',
+        description: 'Unsanitized input',
+        recommendation: 'Use a prepared statement',
+      },
+      {
+        fingerprint: 'suppressed-1',
+        severity: 'CRITICAL',
+        title: 'XSS',
+        active: false,
+        file: 'src/b.ts',
+        line: 20,
+        ruleId: 'SEC-XSS',
+      },
+      {
+        fingerprint: 'ack-1',
+        severity: 'LOW',
+        title: 'Acknowledged',
+        active: false,
+        file: 'src/c.ts',
+        line: 30,
+        ruleId: 'SEC-OTHER',
+      },
+    ]);
+    expect(result.highestSeverity).toBe('HIGH');
+  });
+
+  it('rejects a COMPLETED response whose detailed result is no longer available', async () => {
+    const { clock } = makeVirtualClock();
+    const { fetch } = makeFetch([
+      json(202, { analysisUuid: 'uuid-expired', status: 'QUEUED' }),
+      json(200, {
+        analysisUuid: 'uuid-expired',
+        status: 'COMPLETED',
+        findings: { critical: 1, high: 0, medium: 0, low: 0, suppressed: 0, acknowledged: 0 },
+        resultAvailable: false,
+        items: null,
+      }),
+    ]);
+    const client = makeClient(fetch, clock);
+
+    await expectActionError(client.analyze(request), ActionErrorCode.ANALYSIS_RESULT_UNAVAILABLE);
+  });
+
+  it('rejects a COMPLETED response that claims a result but omits items[]', async () => {
+    const { clock } = makeVirtualClock();
+    const { fetch } = makeFetch([
+      json(202, { analysisUuid: 'uuid-missing', status: 'QUEUED' }),
+      json(200, {
+        analysisUuid: 'uuid-missing',
+        status: 'COMPLETED',
+        resultAvailable: true,
+      }),
+    ]);
+    const client = makeClient(fetch, clock);
+
+    await expectActionError(client.analyze(request), ActionErrorCode.VALIDATION);
   });
 
   it('generates a UUID v4 request id when none is provided', async () => {
@@ -142,7 +255,7 @@ describe('ApiClient.analyze', () => {
 
   it('polls with backoff 2s, 4s, 8s, then caps at 10s', async () => {
     const { clock, sleeps } = makeVirtualClock();
-    const running = () => json(200, { analysisUuid: 'u', status: 'RUNNING' });
+    const running = () => json(200, { analysisUuid: 'u', status: 'PROCESSING' });
     const { fetch } = makeFetch([
       json(202, { analysisUuid: 'u', status: 'QUEUED' }),
       running(),
@@ -219,7 +332,7 @@ describe('ApiClient.analyze', () => {
 
   it('fails with POLLING_DEADLINE once 305s of virtual time elapse', async () => {
     const { clock, elapsed } = makeVirtualClock();
-    const running = () => json(200, { analysisUuid: 'u', status: 'RUNNING' });
+    const running = () => json(200, { analysisUuid: 'u', status: 'PROCESSING' });
     const responses = [json(202, { analysisUuid: 'u', status: 'QUEUED' }), ...Array.from({ length: 200 }, running)];
     const { fetch } = makeFetch(responses);
 

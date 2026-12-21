@@ -257,6 +257,47 @@ describe('runAction', () => {
     expect(failures).toHaveLength(1);
   });
 
+  it('consumes the current API items[] response and ignores non-OPEN findings', async () => {
+    const { deps, outputs, failures } = makeDeps({
+      fetchBody: {
+        analysisUuid: 'uuid-items',
+        status: 'COMPLETED',
+        findings: { critical: 1, high: 1, medium: 0, low: 0, suppressed: 1, acknowledged: 0 },
+        resultAvailable: true,
+        items: [
+          {
+            fingerprint: 'fp-open',
+            severity: 'HIGH',
+            filePath: 'src/app.ts',
+            startLine: 2,
+            endLine: 2,
+            ruleId: 'SEC-OTHER',
+            title: 'Unsafe call',
+            description: 'Unsafe call',
+            recommendation: 'Use a safe API',
+            status: 'OPEN',
+          },
+          {
+            fingerprint: 'fp-suppressed',
+            severity: 'CRITICAL',
+            filePath: 'src/app.ts',
+            startLine: 2,
+            ruleId: 'SEC-SQLI',
+            title: 'Suppressed',
+            status: 'SUPPRESSED',
+          },
+        ],
+      },
+    });
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true, highestSeverity: 'HIGH' });
+    expect(outputs['findings-count']).toBe('1');
+    expect(outputs['highest-severity']).toBe('HIGH');
+    expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+    expect(failures).toHaveLength(1);
+  });
+
   it('never fails the step when fail-on is none', async () => {
     const critical = { ...HIGH_FINDING, severity: 'CRITICAL' };
     const { deps, outputs, failures } = makeDeps({

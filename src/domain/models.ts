@@ -255,13 +255,53 @@ export interface AnalysisRequest {
 }
 
 /** Status values reported by `GET /v1/analyses/{analysisUuid}`. */
-export type AnalysisStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'LLM_OVERRIDE_REJECTED';
+export type AnalysisStatus =
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'LLM_OVERRIDE_REJECTED';
+
+/** Final status of one finding returned in `items[]`. Only `OPEN` is actionable. */
+export type FindingStatus = 'OPEN' | 'SUPPRESSED' | 'ACKNOWLEDGED';
+
+/** Aggregated counters returned in `findings` by the analysis API. */
+export interface FindingsCounts {
+  readonly critical: number;
+  readonly high: number;
+  readonly medium: number;
+  readonly low: number;
+  readonly suppressed: number;
+  readonly acknowledged: number;
+}
+
+/** One detailed finding returned in `items[]` by the analysis API. */
+export interface AnalysisFinding {
+  readonly fingerprint: string;
+  readonly severity: Severity;
+  readonly filePath?: string | null;
+  readonly startLine?: number | null;
+  readonly endLine?: number | null;
+  readonly ruleId?: string | null;
+  readonly title: string;
+  readonly description?: string | null;
+  readonly recommendation?: string | null;
+  readonly status?: FindingStatus;
+}
 
 /** Response body of the analysis endpoints. */
 export interface AnalysisResponse {
   readonly analysisUuid: string;
   readonly status: AnalysisStatus;
-  readonly findings?: readonly Finding[];
+  /** Aggregated counters. The legacy inline-findings array is still accepted. */
+  readonly findings?: FindingsCounts | readonly Finding[];
+  readonly resultAvailable?: boolean;
+  readonly items?: readonly AnalysisFinding[] | null;
+  /** Legacy field; current API derives severity from `items`/`findings`. */
   readonly highestSeverity?: Severity;
-  readonly errorCode?: string;
+  readonly errorCode?: string | null;
+  readonly durationMs?: number | null;
+  readonly createdAt?: string | null;
+  readonly completedAt?: string | null;
 }
