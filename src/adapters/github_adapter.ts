@@ -11,7 +11,7 @@ import {
   formatFindingMarker,
   isBotComment,
   isSummaryComment,
-  parseFingerprints,
+  parseFindingMarkers,
 } from '../domain/fingerprint';
 import type { ExistingThread, InlineComment, PublishOutcome, ReviewPlan } from '../domain/models';
 import { buildReviewBody } from '../domain/review_planner';
@@ -164,17 +164,18 @@ function summarize(body: string, maxChars: number): string {
 function toExistingThreads(threads: readonly NormalizedThread[]): ExistingThread[] {
   const result: ExistingThread[] = [];
   for (const thread of threads) {
-    const fingerprints = parseFingerprints(thread.botBody);
-    if (fingerprints.length === 0) {
+    const markers = parseFindingMarkers(thread.botBody);
+    if (markers.length === 0) {
       continue;
     }
     const lastHuman = thread.humanBodies[thread.humanBodies.length - 1];
     const bodySummary = summarize(thread.botBody, MAX_SUMMARY_CHARS);
-    for (const fingerprint of fingerprints) {
+    for (const marker of markers) {
       result.push({
-        fingerprint,
+        fingerprint: marker.fingerprint,
         resolved: thread.resolved,
         bodySummary,
+        ...(marker.ruleId !== undefined ? { ruleId: marker.ruleId } : {}),
         ...(thread.threadId !== undefined ? { threadId: thread.threadId } : {}),
         ...(thread.commentId !== undefined ? { commentId: thread.commentId } : {}),
         ...(thread.path !== undefined ? { file: thread.path } : {}),
@@ -283,7 +284,7 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
         repo: pr.repo,
         pull_number: pr.number,
         comment_id: thread.commentId,
-        body: `Resolved in commit ${headSha.slice(0, 7)}\n\n${formatFindingMarker(thread.fingerprint)}`,
+        body: `Resolved in commit ${headSha.slice(0, 7)}\n\n${formatFindingMarker(thread.fingerprint, thread.ruleId)}`,
       });
       return 'replied';
     } catch (error) {

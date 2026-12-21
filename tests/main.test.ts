@@ -11,10 +11,18 @@ vi.mock('@actions/core', () => ({
 }));
 vi.mock('@actions/exec', () => ({ getExecOutput: vi.fn() }));
 
-import { type ActionDeps, parseIgnorePatterns, runAction, shouldFail, toOutputDecision } from '../src/main';
+import {
+  type ActionDeps,
+  parseIgnorePatterns,
+  runAction,
+  shouldFail,
+  toAnalysisRelatedContext,
+  toAnalysisThreads,
+  toOutputDecision,
+} from '../src/main';
 import type { GitProviderAdapter } from '../src/adapters/git_provider';
 import type { DiffSource } from '../src/git/git_diff_source';
-import type { ExistingThread, PublishOutcome } from '../src/domain/models';
+import type { ExistingThread, PublishOutcome, RelatedContextItem } from '../src/domain/models';
 import type { FetchLike } from '../src/client/api_client';
 import type { Clock } from '../src/util/clock';
 import { InMemoryWorkspaceReader, type WorkspaceReader } from '../src/context/workspace_reader';
@@ -360,8 +368,11 @@ describe('runAction', () => {
   it('sends existingThreads to the API before analyzing', async () => {
     const thread: ExistingThread = {
       fingerprint: 'fp-existing',
+      file: 'src/app.ts',
+      ruleId: 'SEC-SQLI',
       resolved: false,
       bodySummary: 'Prior finding',
+      developerReply: 'Will fix.',
     };
     const git = makeGitProvider({ threads: [thread] });
     let body: unknown;
@@ -376,7 +387,43 @@ describe('runAction', () => {
     await runAction(deps);
 
     expect(git.readThreads).toHaveBeenCalledTimes(1);
-    expect((body as { existingThreads: unknown[] }).existingThreads).toEqual([thread]);
+    expect((body as { existingThreads: unknown[] }).existingThreads).toEqual([
+      {
+        fingerprint: 'fp-existing',
+        filePath: 'src/app.ts',
+        ruleId: 'SEC-SQLI',
+        status: 'UNRESOLVED',
+        developerReply: 'Will fix.',
+      },
+    ]);
+  });
+
+  it('sends UNKNOWN metadata for legacy threads without file or ruleId', async () => {
+    const thread: ExistingThread = {
+      fingerprint: 'fp-legacy',
+      resolved: true,
+      bodySummary: 'Legacy finding',
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    let body: unknown;
+    const capturingFetch: FetchLike = (_url, init) => {
+      body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      return Promise.resolve(
+        jsonResponse({ analysisUuid: 'uuid-x', status: 'COMPLETED', findings: [] }),
+      );
+    };
+    const { deps } = makeDeps({ gitProvider: git.provider, fetch: capturingFetch });
+
+    await runAction(deps);
+
+    expect((body as { existingThreads: unknown[] }).existingThreads).toEqual([
+      {
+        fingerprint: 'fp-legacy',
+        filePath: 'UNKNOWN',
+        ruleId: 'UNKNOWN',
+        status: 'RESOLVED',
+      },
+    ]);
   });
 
   it('skips publishReview when the plan has no changes but still upserts the summary', async () => {
@@ -522,11 +569,14 @@ describe('related context integration', () => {
     const related = requestBody(fetchBodies)['relatedContext'] as Array<Record<string, unknown>>;
     expect(related).toHaveLength(1);
     expect(related[0]).toMatchObject({
-      file: 'src/math.ts',
+      filePath: 'src/math.ts',
       symbol: 'computeTotal',
-      relation: 'definition',
     });
-    expect(String(related[0]?.['snippet'])).toContain('export function computeTotal');
+    expect(typeof related[0]?.['startLine']).toBe('number');
+    expect(String(related[0]?.['content'])).toContain('export function computeTotal');
+    expect(related[0]).not.toHaveProperty('file');
+    expect(related[0]).not.toHaveProperty('snippet');
+    expect(related[0]).not.toHaveProperty('relation');
   });
 
   it('skips workspace access and sends an empty slice when max-context-chars is 0', async () => {
@@ -574,11 +624,89 @@ describe('related context integration', () => {
     expect(requestBody(fetchBodies)['relatedContext']).toEqual([]);
   });
 
+  it('sends only the documented API request fields', async () => {
+    const { deps, fetchBodies } = makeDeps({ diff: CONTEXT_DIFF });
+    await runAction(deps);
+
+    const body = requestBody(fetchBodies);
+    expect(Object.keys(body).sort()).toEqual(
+      [
+        'commitSha',
+        'existingThreads',
+        'filteredDiff',
+        'prNumber',
+        'provider',
+        'relatedContext',
+        'repoSlug',
+      ].sort(),
+    );
+    expect(body['provider']).toBe('GITHUB');
+    expect(body['commitSha']).toBe('b'.repeat(40));
+    expect(body).not.toHaveProperty('baseSha');
+    expect(body).not.toHaveProperty('headSha');
+  });
+
   it('reports context counters in the review summary', async () => {
     const { deps, summaries } = makeDeps({ diff: CONTEXT_DIFF });
     await runAction(deps);
 
     expect(summaries.join('\n')).toContain('- Context: 1 snippets / ');
+  });
+});
+
+describe('API contract mapping', () => {
+  function relatedItem(index: number, snippet = 'x'): RelatedContextItem {
+    return {
+      file: `src/F${String(index)}.ts`,
+      startLine: 1,
+      endLine: 2,
+      symbol: `symbol${String(index)}`,
+      relation: 'definition',
+      snippet,
+    };
+  }
+
+  it('caps relatedContext at 30 items', () => {
+    const items = Array.from({ length: 35 }, (_, index) => relatedItem(index));
+    expect(toAnalysisRelatedContext(items)).toHaveLength(30);
+  });
+
+  it('caps each relatedContext content at 15000 chars', () => {
+    const [mapped] = toAnalysisRelatedContext([relatedItem(0, 'x'.repeat(20_000))]);
+    expect(mapped?.content).toHaveLength(15_000);
+  });
+
+  it('caps the relatedContext total at 60000 chars', () => {
+    const items = Array.from({ length: 5 }, (_, index) => relatedItem(index, 'x'.repeat(15_000)));
+    expect(toAnalysisRelatedContext(items)).toHaveLength(4);
+  });
+
+  it('caps existingThreads at 200 and maps status', () => {
+    const threads: ExistingThread[] = Array.from({ length: 205 }, (_, index) => ({
+      fingerprint: `fp-${String(index)}`,
+      resolved: index % 2 === 0,
+      bodySummary: '',
+    }));
+
+    const mapped = toAnalysisThreads(threads);
+
+    expect(mapped).toHaveLength(200);
+    expect(mapped[0]?.status).toBe('RESOLVED');
+    expect(mapped[1]?.status).toBe('UNRESOLVED');
+    expect(mapped[0]?.filePath).toBe('UNKNOWN');
+    expect(mapped[0]?.ruleId).toBe('UNKNOWN');
+  });
+
+  it('truncates developerReply to 4000 chars', () => {
+    const [mapped] = toAnalysisThreads([
+      {
+        fingerprint: 'fp-1',
+        resolved: false,
+        bodySummary: '',
+        developerReply: 'x'.repeat(5_000),
+      },
+    ]);
+    expect(mapped?.developerReply).toHaveLength(4_000);
   });
 });
 
@@ -615,11 +743,12 @@ describe('gitlab provider integration', () => {
     expect(outcome.kind).toBe('completed');
     expect(git.readThreads).toHaveBeenCalledWith({ owner: 'group/subgroup', repo: 'project', number: 7 });
     const body = JSON.parse(fetchBodies[0] ?? '{}') as Record<string, unknown>;
-    expect(body['provider']).toBe('gitlab');
+    expect(body['provider']).toBe('GITLAB');
     expect(body['repoSlug']).toBe('group/subgroup/project');
     expect(body['prNumber']).toBe(7);
-    expect(body['baseSha']).toBe('c'.repeat(40));
-    expect(body['headSha']).toBe('d'.repeat(40));
+    expect(body['commitSha']).toBe('d'.repeat(40));
+    expect(body).not.toHaveProperty('baseSha');
+    expect(body).not.toHaveProperty('headSha');
     expect(summaries.join('\n')).toContain('- Provider: GitLab');
   });
 

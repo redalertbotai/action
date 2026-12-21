@@ -126,6 +126,33 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
     ]);
   });
 
+  it('reads the optional ruleId persisted in a newer marker', async () => {
+    const m = makeClient();
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T-rule',
+          isResolved: false,
+          path: 'src/a.ts',
+          line: 10,
+          originalLine: 10,
+          comments: {
+            nodes: [
+              { databaseId: 601, body: '**High**\n<!-- rca-finding: fp-rule ruleId=SEC-SQLI -->', author: null },
+            ],
+          },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const threads = await adapter.readThreads(PR);
+
+    expect(threads).toEqual([
+      expect.objectContaining({ fingerprint: 'fp-rule', ruleId: 'SEC-SQLI' }),
+    ]);
+  });
+
   it('falls back to originalLine when GitHub returns line:null', async () => {
     const m = makeClient();
     m.graphql.mockResolvedValueOnce(

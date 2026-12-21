@@ -31,6 +31,8 @@ export interface Finding {
   readonly line?: number;
   readonly title: string;
   readonly active: boolean;
+  /** Canonical rule identifier returned by the analysis service. */
+  readonly ruleId?: string;
   /** Vulnerability category (e.g. CWE / OWASP identifier). */
   readonly category?: string;
   /** Detailed description of the attack vector or defect. */
@@ -39,9 +41,11 @@ export interface Finding {
   readonly recommendation?: string;
 }
 
-/** An existing review thread on the PR, sent to the API as part of `existingThreads[]`. */
+/** An existing review thread read from the PR; `toAnalysisThreads` maps it to the API wire shape. */
 export interface ExistingThread {
   readonly fingerprint: string;
+  /** Canonical rule identifier persisted in the bot marker, when available. */
+  readonly ruleId?: string;
   /** GraphQL node id (absent on the REST fallback). */
   readonly threadId?: string;
   /** REST comment id. */
@@ -200,8 +204,8 @@ export interface ActionConfig {
 export type ContextRelation = 'definition' | 'caller';
 
 /**
- * A connected code snippet sent in `relatedContext[]`.
- * The field set mirrors exactly what `ApiClient` serializes, so byte accounting stays consistent.
+ * A connected code snippet produced by the call-graph slicer.
+ * `buildRequest` maps it to the `AnalysisRelatedContextItem` wire shape.
  */
 export interface RelatedContextItem {
   /** Workspace-relative file path. */
@@ -218,16 +222,35 @@ export interface RelatedContextItem {
   readonly snippet: string;
 }
 
+/** Provider values accepted by the API enum. */
+export type AnalysisProvider = 'GITHUB' | 'GITLAB';
+
+/** `relatedContext[]` item exactly as serialized to `POST /v1/analyses/pr`. */
+export interface AnalysisRelatedContextItem {
+  readonly filePath: string;
+  readonly symbol?: string;
+  readonly startLine?: number;
+  readonly content: string;
+}
+
+/** `existingThreads[]` item exactly as serialized to `POST /v1/analyses/pr`. */
+export interface AnalysisExistingThread {
+  readonly fingerprint: string;
+  readonly filePath: string;
+  readonly ruleId: string;
+  readonly status: 'RESOLVED' | 'UNRESOLVED';
+  readonly developerReply?: string;
+}
+
 /** Body sent to `POST /v1/analyses/pr`. Field names mirror the API DTO. */
 export interface AnalysisRequest {
-  readonly provider: GitProviderName;
+  readonly provider: AnalysisProvider;
   readonly repoSlug: string;
   readonly prNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
+  readonly commitSha: string;
   readonly filteredDiff: string;
-  readonly relatedContext: readonly RelatedContextItem[];
-  readonly existingThreads: readonly ExistingThread[];
+  readonly relatedContext: readonly AnalysisRelatedContextItem[];
+  readonly existingThreads: readonly AnalysisExistingThread[];
   readonly llmOverride?: LlmOverride;
 }
 
