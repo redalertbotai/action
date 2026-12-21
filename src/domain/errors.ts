@@ -18,6 +18,7 @@ export enum ActionErrorCode {
   QUOTA_EXCEEDED = 'QUOTA_EXCEEDED',
   API_TRANSIENT_EXHAUSTED = 'API_TRANSIENT_EXHAUSTED',
   POLLING_DEADLINE = 'POLLING_DEADLINE',
+  ANALYSIS_RESULT_UNAVAILABLE = 'ANALYSIS_RESULT_UNAVAILABLE',
 }
 
 /** Error with a stable, classified `code`. The message is kept safe for logs by callers. */
