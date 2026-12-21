@@ -46,6 +46,7 @@ const ALLOWED_BUILTINS = new Set([
   'console',
   'crypto',
   'diagnostics_channel',
+  'dns',
   'events',
   'fs',
   'http',
@@ -146,6 +147,12 @@ describe('dist/index.js bundle', () => {
   it('only requires Node builtins (self-contained, no missing packages)', () => {
     const offending = requireTargets(BUNDLE_TEXT).filter((target) => !isAllowedRequire(target));
     expect(offending).toEqual([]);
+  });
+
+  it('bundles @actions packages instead of importing them at runtime', () => {
+    const bundleText = readFileSync(BUNDLE_PATH, 'utf8');
+    expect(bundleText).not.toMatch(/import\(["']@actions\//);
+    expect(bundleText).not.toMatch(/require\(["']@actions\//);
   });
 });
 

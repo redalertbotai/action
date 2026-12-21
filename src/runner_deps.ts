@@ -1,4 +1,5 @@
 import * as core from '@actions/core';
+import { getOctokit } from '@actions/github';
 import { appendFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,11 +12,6 @@ import { FsWorkspaceReader } from './context/workspace_reader.js';
 import type { ActionConfig } from './domain/models.js';
 import { ExecDiffSource } from './git/git_diff_source.js';
 import { realClock } from './util/clock.js';
-
-/** Minimal structural shape of `@actions/github` (loaded lazily). */
-interface ActionsGithubModule {
-  readonly getOctokit: (token: string) => GitHubClient;
-}
 
 /**
  * Builds the real, side-effecting {@link ActionDeps} used by the GitHub Actions
@@ -95,30 +91,22 @@ function createGitLabProvider(config: ActionConfig, env: ActionEnv): Promise<Git
 }
 
 /**
- * Builds the GitHub adapter from a lazily loaded Octokit client. `@actions/github` is imported
- * dynamically so the bundle keeps working before the runtime dependency is installed; it is a
- * CJS package, so the ESM namespace is unwrapped via its `default` export.
+ * Builds the GitHub adapter from the bundled Octokit client. `@actions/github` is imported
+ * statically so the self-contained action bundle never resolves packages at runtime.
  */
-async function createGitHubProvider(): Promise<GitHubProviderAdapter> {
-  const moduleId = '@actions/github';
-  const loaded = (await import(/* @vite-ignore */ moduleId)) as unknown as {
-    readonly getOctokit?: ActionsGithubModule['getOctokit'];
-    readonly default?: ActionsGithubModule;
-  };
-  const getOctokit = loaded.getOctokit ?? loaded.default?.getOctokit;
-  if (getOctokit === undefined) {
-    throw new Error('@actions/github did not expose getOctokit');
-  }
-  const client = getOctokit(core.getInput('github-token'));
-  return new GitHubProviderAdapter({
-    client,
-    logger: {
-      info: (message) => {
-        core.info(message);
+function createGitHubProvider(): Promise<GitProviderAdapter> {
+  const client = getOctokit(core.getInput('github-token')) as unknown as GitHubClient;
+  return Promise.resolve(
+    new GitHubProviderAdapter({
+      client,
+      logger: {
+        info: (message) => {
+          core.info(message);
+        },
+        warn: (message) => {
+          core.warning(message);
+        },
       },
-      warn: (message) => {
-        core.warning(message);
-      },
-    },
-  });
+    }),
+  );
 }
