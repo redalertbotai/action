@@ -99,6 +99,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Validate stable tag
         env:
@@ -107,6 +109,18 @@ jobs:
           if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "::error::Tag '$RELEASE_TAG' is not a stable vX.Y.Z tag; refusing to move v1."
             exit 1
+          fi
+
+      - name: Create release tag if missing
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          git fetch --tags --force
+          if git rev-parse -q --verify "refs/tags/$RELEASE_TAG" >/dev/null; then
+            echo "Tag $RELEASE_TAG already exists"
+          else
+            git tag "$RELEASE_TAG"
+            git push origin "$RELEASE_TAG"
           fi
 
       - name: Move and push v1
