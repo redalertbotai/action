@@ -47,12 +47,19 @@ Releases are produced by `.github/workflows/release.yml`. It runs only through `
 (with a `dry_run` option) or on a push of a `v*.*.*` tag. It never runs on pushes to `main`.
 Moving the floating `v1` tag happens only for a stable tag and outside `dry_run`.
 
-Tag protection is enforced with a GitHub Ruleset that blocks tag mutation. The release workflow
-must be able to create `v*` tags, so the Ruleset must grant a bypass for the `github-actions[bot]`
-actor on `v*` tags only. Verify this bypass before running a release; without it the release job
-fails when it creates the tag.
+Tag protection is enforced by the repository ruleset `Protect release tags` (id `30159715`):
+it targets `refs/tags/v*`, excludes the floating `refs/tags/v1`, and blocks `update`,
+`non_fast_forward` and `deletion` of release tags. Release tag creation remains allowed.
 
-Do not create tags, releases, or published packages manually outside this workflow.
+The built-in GitHub Actions integration cannot be used as a ruleset bypass actor; the Rulesets
+API rejects it with `Actor GitHub Actions integration must be part of the ruleset source or owner
+organization`. The workflow therefore does not rely on a bypass: it creates the stable tag when
+missing and force-moves only `v1`, which is excluded from the ruleset. `vX.Y.Z` tags are
+immutable once created.
+
+If a release tag needs correction, an administrator must edit or temporarily disable the
+ruleset; there is no bypass actor. For stable releases, do not create the tag manually: the
+workflow creates `vX.Y.Z` when missing.
 
 ## Reporting security issues
 

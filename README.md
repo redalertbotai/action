@@ -31,7 +31,7 @@ jobs:
         with:
           # Required: the diff is computed between base and head, so full history must be present.
           fetch-depth: 0
-      - uses: redalertbotai/red-alert-bot-action@v1
+      - uses: redalertbotai/action@v1
         with:
           saas-api-key: ${{ secrets.RED_ALERT_BOT_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -44,7 +44,7 @@ consumers need neither Node dependencies nor a build step. Include it in your `.
 
 ```yaml
 include:
-  - remote: 'https://raw.githubusercontent.com/redalertbotai/red-alert-bot-action/v1/templates/gitlab-ci.yml'
+  - remote: 'https://raw.githubusercontent.com/redalertbotai/action/v1/templates/gitlab-ci.yml'
 
 redalert-review:
   extends: .redalert
@@ -115,7 +115,7 @@ Supply a custom LLM provider instead of the managed model. All three inputs are 
 together — a partial configuration fails fast without hitting the network:
 
 ```yaml
-      - uses: redalertbotai/red-alert-bot-action@v1
+      - uses: redalertbotai/action@v1
         with:
           saas-api-key: ${{ secrets.RED_ALERT_BOT_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
