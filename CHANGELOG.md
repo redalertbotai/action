@@ -13,6 +13,9 @@ All notable changes to this project are documented in this file. The format foll
 - Persist the finding `ruleId` in the hidden marker and carry it into `existingThreads[]`; legacy
   comments without it send `UNKNOWN`, which satisfies the API contract and does not affect
   fingerprint-based matching.
+- Read the current `GET /v1/analyses/{analysisUuid}` response (`items[]`, `findings` counters,
+  `resultAvailable`, `PROCESSING`) and map `OPEN`/`SUPPRESSED`/`ACKNOWLEDGED` to actionable
+  findings; fail explicitly when a completed analysis no longer has a detailed result.
 
 ## [1.0.0]
 

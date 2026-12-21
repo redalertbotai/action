@@ -7,9 +7,11 @@ import { randomUUID } from 'node:crypto';
 import { ActionError, ActionErrorCode } from '../domain/errors';
 import {
   computeHighestSeverity,
+  type AnalysisFinding,
   type AnalysisRequest,
   type AnalysisResponse,
   type AnalysisStatus,
+  type Finding,
   type Severity,
 } from '../domain/models';
 import { realClock, type Clock } from '../util/clock';
@@ -73,10 +75,73 @@ export function classifyResponse(status: number): ResponseClassification {
   }
 }
 
-/** Analysis result after a terminal status, with the effective severity resolved. */
-export interface AnalysisResult extends AnalysisResponse {
-  /** `highestSeverity` from the API, or derived from `findings[]` (empty or inactive → `NONE`). */
-  readonly effectiveHighestSeverity: Severity;
+/** Analysis result after a terminal status, normalized to the action's `Finding` model. */
+export interface AnalysisResult {
+  readonly analysisUuid: string;
+  readonly status: AnalysisStatus;
+  readonly findings: readonly Finding[];
+  readonly highestSeverity: Severity;
+}
+
+/**
+ * Maps the API response to the action's internal findings. The current API returns
+ * detailed findings in `items[]`; an inline `findings[]` array is still accepted for
+ * compatibility with older responses and fixtures.
+ */
+function toFindings(response: AnalysisResponse): readonly Finding[] {
+  if (response.status === 'COMPLETED' && response.resultAvailable === false) {
+    throw new ActionError(
+      ActionErrorCode.ANALYSIS_RESULT_UNAVAILABLE,
+      'The analysis completed but its detailed result is no longer available.',
+    );
+  }
+  if (Array.isArray(response.items)) {
+    return response.items.map(toFinding);
+  }
+  if (Array.isArray(response.findings)) {
+    return response.findings as readonly Finding[];
+  }
+  if (response.status === 'COMPLETED' && response.resultAvailable === true) {
+    throw new ActionError(
+      ActionErrorCode.VALIDATION,
+      'The analysis response is missing the detailed items array.',
+    );
+  }
+  if (response.status === 'COMPLETED' && response.findings !== undefined) {
+    throw new ActionError(
+      ActionErrorCode.VALIDATION,
+      'The analysis response has counters but no detailed items array.',
+    );
+  }
+  return [];
+}
+
+/** Maps one API `items[]` entry. Only `OPEN` findings are actionable. */
+function toFinding(item: AnalysisFinding): Finding {
+  const status = item.status ?? 'OPEN';
+  return {
+    fingerprint: item.fingerprint,
+    severity: item.severity,
+    title: item.title,
+    active: status === 'OPEN',
+    ...(nonEmpty(item.filePath) ? { file: item.filePath } : {}),
+    ...(isPositiveLine(item.startLine) ? { line: item.startLine } : {}),
+    ...(nonEmpty(item.ruleId) ? { ruleId: item.ruleId } : {}),
+    ...(item.description !== null && item.description !== undefined
+      ? { description: item.description }
+      : {}),
+    ...(item.recommendation !== null && item.recommendation !== undefined
+      ? { recommendation: item.recommendation }
+      : {}),
+  };
+}
+
+function nonEmpty(value: string | null | undefined): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isPositiveLine(value: number | null | undefined): value is number {
+  return typeof value === 'number' && value > 0;
 }
 
 export interface ApiClientConfig {
@@ -235,9 +300,12 @@ export class ApiClient {
         'The BYOK LLM override was rejected by the analysis service.',
       );
     }
+    const findings = toFindings(response);
     return {
-      ...response,
-      effectiveHighestSeverity: response.highestSeverity ?? computeHighestSeverity(response.findings),
+      analysisUuid: response.analysisUuid,
+      status: response.status,
+      findings,
+      highestSeverity: response.highestSeverity ?? computeHighestSeverity(findings),
     };
   }
 
