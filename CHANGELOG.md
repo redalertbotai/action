@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [1.0.0]
+
+First public release of the Red Alert Bot CI/CD Action for GitHub Marketplace.
+
+### Added
+
+- Action scaffold (`node20` runtime, `dist/index.js` bundle) with diff collection, filtering,
+  and prioritized truncation within configurable character budgets (phase 01).
+- Unified diff filter, Red Alert Bot HTTP client (`POST /v1/analyses/pr` with polling), and
+  `.redalertignore` support (phase 01).
+- Thread memory and idempotent review publishing: findings are fingerprinted, duplicates are
+  skipped, and out-of-hunk findings fall back to the summary comment (phase 02).
+- Call-graph slicer that builds `relatedContext` for Java, Python, TypeScript/JavaScript, and Go
+  within the context budget, and blocks sensitive files (phase 03).
+- GitLab CI adapter for merge requests, with the reusable `templates/gitlab-ci.yml` template,
+  `provider`, `gitlab-token`, `gitlab-url`, and `gitlab-auth` inputs (phase 04).
+- BYOK (bring your own LLM) configuration, validated all-or-none (phase 04).
+- Public documentation for GitHub Marketplace: README, SECURITY, CONTRIBUTING, and CHANGELOG
+  (phase 04).
+
+### Changed
+
+- `github-token` is optional at the action interface; it is required by configuration validation
+  only when the detected provider is `github` (phase 04).

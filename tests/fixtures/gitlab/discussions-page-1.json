@@ -1,0 +1,26 @@
+[
+  {
+    "id": "disc-bot-1",
+    "resolved": false,
+    "notes": [
+      {
+        "id": 101,
+        "resolvable": true,
+        "resolved": false,
+        "body": "**[HIGH] SQL injection**\n\n<!-- rca-finding: fp-sqli-1 -->",
+        "position": { "new_path": "src/db.ts", "new_line": 42 }
+      },
+      {
+        "id": 102,
+        "body": "Acknowledged, will fix."
+      }
+    ]
+  },
+  {
+    "id": "disc-human",
+    "resolved": false,
+    "notes": [
+      { "id": 103, "body": "LGTM overall." }
+    ]
+  }
+]

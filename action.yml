@@ -1,0 +1,92 @@
+name: 'Red Alert Bot'
+description: 'AI code review for pull requests and merge requests: analyzes diffs and publishes idempotent inline findings.'
+author: 'redalertbotai'
+
+branding:
+  icon: 'shield'
+  color: 'red'
+
+inputs:
+  saas-api-key:
+    description: 'Red Alert Bot SaaS API key. Stored as a secret and never logged.'
+    required: true
+  provider:
+    description: 'Git provider: auto, github or gitlab. Empty or auto detects the runner (GITLAB_CI=true selects gitlab).'
+    required: false
+    default: ''
+  github-token:
+    description: 'GitHub token used to read PR context and publish review comments. Required when the provider is github. Never logged.'
+    required: false
+  gitlab-token:
+    description: 'GitLab token (Project or Group Access Token, or CI_JOB_TOKEN with gitlab-auth job-token). Required when the provider is gitlab. Never logged.'
+    required: false
+  gitlab-url:
+    description: 'GitLab API v4 base URL. Must use HTTPS unless targeting localhost or 127.0.0.1. Defaults to CI_API_V4_URL or https://gitlab.com/api/v4.'
+    required: false
+    default: ''
+  gitlab-auth:
+    description: 'GitLab authentication mode: private-token (PRIVATE-TOKEN header) or job-token (JOB-TOKEN header, GitLab 16.0+).'
+    required: false
+    default: 'private-token'
+  fail-on:
+    description: 'Lowest finding severity that fails the step: critical, high, medium, low or none.'
+    required: false
+    default: 'high'
+  api-url:
+    description: 'Red Alert Bot API base URL. Must use HTTPS unless targeting localhost or 127.0.0.1.'
+    required: false
+    default: 'https://api.redalertbot.ai'
+  max-diff-chars:
+    description: 'Maximum characters of filtered diff sent to the API (1 to 400000 recommended).'
+    required: false
+    default: '400000'
+  max-context-chars:
+    description: 'Maximum characters of related code context sent to the API (0 to 100000 recommended).'
+    required: false
+    default: '100000'
+  max-total-chars:
+    description: 'Optional combined cap for filtered diff plus related context characters. Defaults to max-diff-chars + max-context-chars.'
+    required: false
+    default: ''
+  exclude-paths:
+    description: 'Comma-separated glob patterns of paths to exclude from analysis.'
+    required: false
+    default: ''
+  llm-base-url:
+    description: 'Optional BYOK LLM base URL. Requires llm-api-key and llm-model (all-or-none).'
+    required: false
+    default: ''
+  llm-api-key:
+    description: 'Optional BYOK LLM API key. Requires llm-base-url and llm-model (all-or-none). Never logged.'
+    required: false
+    default: ''
+  llm-model:
+    description: 'Optional BYOK LLM model identifier. Requires llm-base-url and llm-api-key (all-or-none).'
+    required: false
+    default: ''
+  max-inline-comments:
+    description: 'Maximum number of inline review comments published per run (positive integer).'
+    required: false
+    default: '25'
+  auto-resolve:
+    description: 'Whether findings no longer reported by the analysis are automatically resolved (true or false).'
+    required: false
+    default: 'true'
+  post-clean-review:
+    description: 'Whether a clean review is posted when the analysis reports no findings (true or false).'
+    required: false
+    default: 'false'
+
+outputs:
+  analysis-uuid:
+    description: 'UUID of the analysis created by Red Alert Bot.'
+  findings-count:
+    description: 'Number of findings reported for the analysis.'
+  highest-severity:
+    description: 'Highest severity among findings: CRITICAL, HIGH, MEDIUM, LOW or NONE.'
+  review-decision:
+    description: 'Review decision: APPROVED or CHANGES_REQUESTED.'
+
+runs:
+  using: 'node20'
+  main: 'dist/index.js'

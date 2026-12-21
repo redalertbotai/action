@@ -1,0 +1,41 @@
+import { helperFn } from './utils/helper';
+import type { Config } from '../config/settings';
+import * as logger from './logger';
+import { parseOptions as po, formatOutput } from './format';
+import axios from 'axios';
+
+// function commentedOut() {}
+export interface UserRecord {
+  id: string;
+}
+
+export type UserId = string;
+
+export enum UserRole {
+  Admin,
+}
+
+export class UserService {
+  constructor(private readonly repo: Repo) {}
+
+  public async findUser(id: string): Promise<UserRecord> {
+    const record = helperFn(id);
+    return formatOutput(record);
+  }
+
+  private validateInput(input: string): boolean {
+    if (input.length === 0) {
+      return false;
+    }
+    return true;
+  }
+}
+
+export function buildReport(data: string) {
+  logger.info(data);
+  return po(data);
+}
+
+const computeTotal = (items: number[]) => items.reduce((a, b) => a + b, 0);
+
+let sharedState = 0;

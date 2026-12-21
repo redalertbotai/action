@@ -1,0 +1,244 @@
+/**
+ * Pure, immutable domain models shared by every module.
+ * Zero I/O: this file must not import `@actions/*`, `picomatch` or any HTTP module.
+ */
+
+/** Severity levels reported by the Red Alert Bot API, ordered from lowest to highest. */
+export type Severity = 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+/** Threshold accepted by the `fail-on` input. */
+export type FailOn = 'critical' | 'high' | 'medium' | 'low' | 'none';
+
+/** Ordinal rank of each severity: `NONE=0 < LOW=1 < MEDIUM=2 < HIGH=3 < CRITICAL=4`. */
+const SEVERITY_RANK: Readonly<Record<Severity, number>> = {
+  NONE: 0,
+  LOW: 1,
+  MEDIUM: 2,
+  HIGH: 3,
+  CRITICAL: 4,
+};
+
+/** Returns the ordinal rank of a severity (`NONE=0 ... CRITICAL=4`). */
+export function rank(severity: Severity): number {
+  return SEVERITY_RANK[severity];
+}
+
+/** A single finding emitted by the analysis. Fase 01 uses it only for counting and severity. */
+export interface Finding {
+  readonly fingerprint: string;
+  readonly severity: Severity;
+  readonly file?: string;
+  readonly line?: number;
+  readonly title: string;
+  readonly active: boolean;
+  /** Vulnerability category (e.g. CWE / OWASP identifier). */
+  readonly category?: string;
+  /** Detailed description of the attack vector or defect. */
+  readonly description?: string;
+  /** Suggested remediation. */
+  readonly recommendation?: string;
+}
+
+/** An existing review thread on the PR, sent to the API as part of `existingThreads[]`. */
+export interface ExistingThread {
+  readonly fingerprint: string;
+  /** GraphQL node id (absent on the REST fallback). */
+  readonly threadId?: string;
+  /** REST comment id. */
+  readonly commentId?: number;
+  readonly file?: string;
+  readonly line?: number;
+  /** GraphQL `isResolved`; REST fallback is `false`. */
+  readonly resolved: boolean;
+  /** First line of the bot comment, sanitized and free of secrets. */
+  readonly bodySummary: string;
+  /** Latest human (non-bot) reply, if any. */
+  readonly developerReply?: string;
+}
+
+/** An inline review comment anchored to a line of the new file (RIGHT side of the diff). */
+export interface InlineComment {
+  readonly path: string;
+  readonly line: number;
+  readonly side: 'RIGHT';
+  readonly body: string;
+  readonly fingerprint: string;
+}
+
+/** Decision submitted with the final PR review. */
+export type ReviewDecision = 'REQUEST_CHANGES' | 'COMMENT' | 'APPROVE';
+
+/** Output value of the `review-decision` action output. */
+export type NewReviewDecision = 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED';
+
+/** Deterministic plan describing how a review run should publish its findings. */
+export interface ReviewPlan {
+  readonly inlineComments: readonly InlineComment[];
+  /** Findings that go to the review body (outside the diff or file missing). */
+  readonly outOfDiffFindings: readonly Finding[];
+  /** Open threads to resolve or close. */
+  readonly toResolve: readonly ExistingThread[];
+  /** Fingerprints skipped because an open thread already exists. */
+  readonly duplicatesSkipped: readonly string[];
+  /** Fingerprints that exceeded `max-inline-comments`. */
+  readonly overflowToSummary: readonly string[];
+  readonly decision: ReviewDecision;
+  /** `false` means only the summary comment needs to be upserted. */
+  readonly hasChanges: boolean;
+}
+
+/** Result of publishing a review through a git provider adapter. */
+export interface PublishOutcome {
+  readonly posted: boolean;
+  readonly degraded: boolean;
+  readonly reason?: 'forbidden' | 'not-allowed-approve' | 'not-allowed-resolve' | 'position-rejected';
+}
+
+/**
+ * Returns the highest severity among active findings.
+ * Inactive findings (`active=false`) are ignored; an empty list yields `NONE`.
+ */
+export function computeHighestSeverity(findings: readonly Finding[] | undefined): Severity {
+  let highest: Severity = 'NONE';
+  for (const finding of findings ?? []) {
+    if (!finding.active) {
+      continue;
+    }
+    if (rank(finding.severity) > rank(highest)) {
+      highest = finding.severity;
+    }
+  }
+  return highest;
+}
+
+/** A unified diff hunk. `body` holds the raw hunk lines, starting with the `@@` header. */
+export interface Hunk {
+  readonly oldStart: number;
+  readonly oldCount: number;
+  readonly newStart: number;
+  readonly newCount: number;
+  readonly body: string;
+}
+
+/** Priority tier used when the filtered diff must be truncated. */
+export type DiffFileTier = 'source' | 'config' | 'test' | 'docs' | 'fixture' | 'other';
+
+/** A file entry parsed from a unified diff. */
+export interface DiffFile {
+  /** Post-rename path (the `b/` side). */
+  readonly path: string;
+  /** Pre-rename path, present only for renames. */
+  readonly oldPath?: string;
+  readonly isBinary: boolean;
+  readonly isNew: boolean;
+  readonly isDeleted: boolean;
+  readonly isRenamed: boolean;
+  readonly hunks: readonly Hunk[];
+  /** Line numbers of the new file that are eligible for inline comments. */
+  readonly validNewLines: ReadonlySet<number>;
+  readonly tier: DiffFileTier;
+  /** Full unified text for this file (header and hunks). */
+  readonly rawText: string;
+}
+
+/** Options that control diff filtering. */
+export interface FilterOptions {
+  readonly maxDiffChars: number;
+  /** Extra glob patterns (picomatch syntax) from the `exclude-paths` input. */
+  readonly excludePaths: readonly string[];
+  /** Patterns loaded from the repository `.redalertignore` file. */
+  readonly redalertIgnore: readonly string[];
+}
+
+/** Result of filtering a unified diff. */
+export interface FilterResult {
+  readonly filteredDiff: string;
+  readonly files: readonly DiffFile[];
+  readonly truncatedFiles: readonly string[];
+  readonly excludedFiles: readonly string[];
+  readonly totalChars: number;
+}
+
+/** Optional BYOK LLM override. Present only when all three inputs are configured. */
+export interface LlmOverride {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly model: string;
+}
+
+/** Git hosting platform that owns the pull or merge request under review. */
+export type GitProviderName = 'github' | 'gitlab';
+
+/** GitLab authentication mode: project/group access token or CI job token (GitLab 16.0+). */
+export type GitLabAuthMode = 'private-token' | 'job-token';
+
+/** Validated action configuration. */
+export interface ActionConfig {
+  readonly saasApiKey: string;
+  readonly provider: GitProviderName;
+  /** GitHub token. Required when `provider` is `github`. */
+  readonly githubToken?: string;
+  /** GitLab token (access token or CI job token). Required when `provider` is `gitlab`. */
+  readonly gitlabToken?: string;
+  /** GitLab API base URL, e.g. `https://gitlab.example.com/api/v4`. */
+  readonly gitlabUrl?: string;
+  readonly gitlabAuth?: GitLabAuthMode;
+  readonly failOn: FailOn;
+  readonly apiUrl: string;
+  readonly maxDiffChars: number;
+  readonly maxContextChars: number;
+  /** Optional combined cap; when absent only `maxContextChars` bounds the context slice. */
+  readonly maxTotalChars?: number;
+  readonly excludePaths: readonly string[];
+  readonly maxInlineComments: number;
+  readonly autoResolve: boolean;
+  readonly postCleanReview: boolean;
+  readonly llmOverride?: LlmOverride;
+}
+
+/** Relation between a context snippet and the changed code: a definition it depends on, or a caller of it. */
+export type ContextRelation = 'definition' | 'caller';
+
+/**
+ * A connected code snippet sent in `relatedContext[]`.
+ * The field set mirrors exactly what `ApiClient` serializes, so byte accounting stays consistent.
+ */
+export interface RelatedContextItem {
+  /** Workspace-relative file path. */
+  readonly file: string;
+  /** First line of the snippet (1-based, inclusive). */
+  readonly startLine: number;
+  /** Last line of the snippet (1-based, inclusive). */
+  readonly endLine: number;
+  /** Symbol that links the snippet to the changed code. */
+  readonly symbol: string;
+  /** Whether the snippet is a definition the diff depends on or a caller of the diff. */
+  readonly relation: ContextRelation;
+  /** Redacted source text of the snippet. */
+  readonly snippet: string;
+}
+
+/** Body sent to `POST /v1/analyses/pr`. Field names mirror the API DTO. */
+export interface AnalysisRequest {
+  readonly provider: GitProviderName;
+  readonly repoSlug: string;
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly filteredDiff: string;
+  readonly relatedContext: readonly RelatedContextItem[];
+  readonly existingThreads: readonly ExistingThread[];
+  readonly llmOverride?: LlmOverride;
+}
+
+/** Status values reported by `GET /v1/analyses/{analysisUuid}`. */
+export type AnalysisStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'LLM_OVERRIDE_REJECTED';
+
+/** Response body of the analysis endpoints. */
+export interface AnalysisResponse {
+  readonly analysisUuid: string;
+  readonly status: AnalysisStatus;
+  readonly findings?: readonly Finding[];
+  readonly highestSeverity?: Severity;
+  readonly errorCode?: string;
+}

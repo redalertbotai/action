@@ -1,0 +1,534 @@
+import { ApiClient } from './client/api_client.js';
+import type { AnalysisResult, FetchLike, Logger } from './client/api_client.js';
+import { createGlobMatcher } from './diff_glob.js';
+import { sliceRelatedContext, type SliceResult } from './context/context_slicer.js';
+import type { WorkspaceReader } from './context/workspace_reader.js';
+import { collectAndFilter } from './domain/diff_filter.js';
+import { ActionError, ActionErrorCode } from './domain/errors.js';
+import type { GitProviderAdapter, PrRef } from './adapters/git_provider.js';
+import {
+  computeHighestSeverity,
+  rank,
+  type ActionConfig,
+  type AnalysisRequest,
+  type DiffFile,
+  type ExistingThread,
+  type FailOn,
+  type Finding,
+  type NewReviewDecision,
+  type PublishOutcome,
+  type RelatedContextItem,
+  type ReviewDecision,
+  type ReviewPlan,
+  type Severity,
+} from './domain/models.js';
+import { planReview } from './domain/review_planner.js';
+import type { DiffSource, PullRequestEventPayload } from './git/git_diff_source.js';
+import { parseConfig, type RawInputs } from './inputs/config.js';
+import { Redactor } from './reporting/redact.js';
+import { renderSummary } from './reporting/summary.js';
+import { detectProvider, resolveContext } from './source/ci_context.js';
+import { collectSecrets } from './source/secrets.js';
+import type { Clock } from './util/clock.js';
+
+/** Environment variables the orchestration reads from. Tests inject a plain object. */
+export interface ActionEnv {
+  readonly GITHUB_REPOSITORY?: string | undefined;
+  readonly GITHUB_EVENT_PATH?: string | undefined;
+  readonly GITHUB_WORKSPACE?: string | undefined;
+  readonly GITHUB_BASE_REF?: string | undefined;
+  readonly GITHUB_SHA?: string | undefined;
+  readonly GITHUB_STEP_SUMMARY?: string | undefined;
+  readonly GITLAB_CI?: string | undefined;
+  readonly CI_PROJECT_PATH?: string | undefined;
+  readonly CI_MERGE_REQUEST_IID?: string | undefined;
+  readonly CI_MERGE_REQUEST_DIFF_BASE_SHA?: string | undefined;
+  readonly CI_COMMIT_SHA?: string | undefined;
+  readonly CI_API_V4_URL?: string | undefined;
+  readonly GITLAB_TOKEN?: string | undefined;
+  readonly CI_JOB_TOKEN?: string | undefined;
+  readonly CI_PROJECT_DIR?: string | undefined;
+}
+
+/** All side-effecting collaborators and runner bindings, injected so tests stay offline. */
+export interface ActionDeps {
+  readonly env: ActionEnv;
+  getInput: (name: string) => string;
+  setSecret: (value: string) => void;
+  setOutput: (name: string, value: string) => void;
+  setFailed: (message: string) => void;
+  info: (message: string) => void;
+  warning: (message: string) => void;
+  writeSummary: (markdown: string) => Promise<void>;
+  readTextFile: (path: string) => Promise<string>;
+  readonly diffSource: DiffSource;
+  readonly fetch: FetchLike;
+  readonly clock: Clock;
+  /**
+   * Resolves the git hosting adapter for the detected provider. Called at most once per run and
+   * memoized by the caller so a rejected construction surfaces as a single classified error.
+   */
+  readonly gitProvider: (config: ActionConfig) => Promise<GitProviderAdapter>;
+  /** Read-only workspace access used by the call-graph slicer. */
+  readonly workspaceReader: WorkspaceReader;
+}
+
+/** Terminal outcome of `runAction`. `kind` never throws to the caller; failures are reported to `setFailed`. */
+export type RunOutcome =
+  | { readonly kind: 'completed'; readonly failed: boolean; readonly highestSeverity: Severity }
+  | { readonly kind: 'error'; readonly message: string };
+
+interface AnalysisBody extends PullRequestEventPayload {
+  number?: number | undefined;
+}
+
+const REDALERTIGNORE_FILE = '.redalertignore';
+const OUTPUT_ANALYSIS_UUID = 'analysis-uuid';
+const OUTPUT_FINDINGS_COUNT = 'findings-count';
+const OUTPUT_HIGHEST_SEVERITY = 'highest-severity';
+const OUTPUT_REVIEW_DECISION = 'review-decision';
+
+/** Parses `.redalertignore` content: trims, drops blanks and `#` comments. */
+export function parseIgnorePatterns(content: string): readonly string[] {
+  return content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+}
+
+/** `fail-on` comparison: `none` never fails; otherwise fails when `rank(sev) >= rank(failOn)`. */
+export function shouldFail(highest: Severity, failOn: FailOn): boolean {
+  if (failOn === 'none') {
+    return false;
+  }
+  return rank(highest) >= rank(failOn.toUpperCase() as Severity);
+}
+
+/** Maps the planner verdict to the `review-decision` output value. */
+export function toOutputDecision(decision: ReviewDecision): NewReviewDecision {
+  switch (decision) {
+    case 'APPROVE':
+      return 'APPROVED';
+    case 'REQUEST_CHANGES':
+      return 'CHANGES_REQUESTED';
+    case 'COMMENT':
+      return 'COMMENTED';
+  }
+}
+
+function normalizeInput(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readRawInputs(deps: ActionDeps): RawInputs {
+  const opt = (name: string): string | undefined => normalizeInput(deps.getInput(name));
+  const failOn = opt('fail-on');
+  const apiUrl = opt('api-url');
+  const maxDiffChars = opt('max-diff-chars');
+  const maxContextChars = opt('max-context-chars');
+  const maxTotalChars = opt('max-total-chars');
+  const excludePaths = opt('exclude-paths');
+  const llmBaseUrl = opt('llm-base-url');
+  const llmApiKey = opt('llm-api-key');
+  const llmModel = opt('llm-model');
+  const maxInlineComments = opt('max-inline-comments');
+  const autoResolve = opt('auto-resolve');
+  const postCleanReview = opt('post-clean-review');
+  const provider = opt('provider');
+  const gitlabToken = opt('gitlab-token');
+  const gitlabUrl = opt('gitlab-url');
+  const gitlabAuth = opt('gitlab-auth');
+  return {
+    saasApiKey: deps.getInput('saas-api-key'),
+    githubToken: deps.getInput('github-token'),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(gitlabToken !== undefined ? { gitlabToken } : {}),
+    ...(gitlabUrl !== undefined ? { gitlabUrl } : {}),
+    ...(gitlabAuth !== undefined ? { gitlabAuth } : {}),
+    ...(failOn !== undefined ? { failOn } : {}),
+    ...(apiUrl !== undefined ? { apiUrl } : {}),
+    ...(maxDiffChars !== undefined ? { maxDiffChars } : {}),
+    ...(maxContextChars !== undefined ? { maxContextChars } : {}),
+    ...(maxTotalChars !== undefined ? { maxTotalChars } : {}),
+    ...(excludePaths !== undefined ? { excludePaths } : {}),
+    ...(llmBaseUrl !== undefined ? { llmBaseUrl } : {}),
+    ...(llmApiKey !== undefined ? { llmApiKey } : {}),
+    ...(llmModel !== undefined ? { llmModel } : {}),
+    ...(maxInlineComments !== undefined ? { maxInlineComments } : {}),
+    ...(autoResolve !== undefined ? { autoResolve } : {}),
+    ...(postCleanReview !== undefined ? { postCleanReview } : {}),
+  };
+}
+
+function buildRequest(
+  config: ActionConfig,
+  repoSlug: string,
+  prNumber: number,
+  headSha: string,
+  baseSha: string,
+  filteredDiff: string,
+  relatedContext: readonly RelatedContextItem[],
+  existingThreads: readonly ExistingThread[],
+): AnalysisRequest {
+  return {
+    provider: config.provider,
+    repoSlug,
+    prNumber,
+    headSha,
+    baseSha,
+    filteredDiff,
+    relatedContext: [...relatedContext],
+    existingThreads: [...existingThreads],
+    ...(config.llmOverride !== undefined ? { llmOverride: config.llmOverride } : {}),
+  };
+}
+
+function applyOutputs(
+  deps: ActionDeps,
+  analysisUuid: string,
+  findingsCount: number,
+  highest: Severity,
+  decision: NewReviewDecision,
+): void {
+  deps.setOutput(OUTPUT_ANALYSIS_UUID, analysisUuid);
+  deps.setOutput(OUTPUT_FINDINGS_COUNT, String(findingsCount));
+  deps.setOutput(OUTPUT_HIGHEST_SEVERITY, highest);
+  deps.setOutput(OUTPUT_REVIEW_DECISION, decision);
+}
+
+/** Parses the event payload file (`.pull_request.payload`), returning `{}` when absent. */
+async function loadPayload(deps: ActionDeps): Promise<AnalysisBody> {
+  const eventPath = deps.env.GITHUB_EVENT_PATH;
+  if (eventPath === undefined) {
+    return {};
+  }
+  const text = await deps.readTextFile(eventPath);
+  return JSON.parse(text) as AnalysisBody;
+}
+
+/**
+ * Runs the full action against injected dependencies.
+ * Never throws: classified and unexpected errors are turned into a redacted `error` outcome.
+ */
+export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
+  const raw = readRawInputs(deps);
+
+  const secrets = collectSecrets({ raw, env: deps.env });
+  for (const secret of secrets) {
+    deps.setSecret(secret);
+  }
+  const redactor = new Redactor(secrets);
+
+  const toMessage = (error: unknown): string =>
+    error instanceof ActionError
+      ? `[${error.code}] ${error.message}`
+      : (error instanceof Error ? error.message : String(error));
+
+  let providerPromise: Promise<GitProviderAdapter> | undefined;
+  const gitProvider = (config: ActionConfig): Promise<GitProviderAdapter> => {
+    providerPromise ??= deps.gitProvider(config);
+    return providerPromise;
+  };
+
+  try {
+    const provider = detectProvider(deps.env, raw.provider);
+    const config = parseConfig(raw, provider);
+    const payload = await loadPayload(deps);
+    const context = resolveContext(deps.env, payload, provider);
+
+    const rawDiff = await deps.diffSource.getDiff(context.baseSha, context.headSha);
+    const ignoreContent = await deps
+      .readTextFile(`${deps.env.GITHUB_WORKSPACE ?? deps.env.CI_PROJECT_DIR ?? '.'}/${REDALERTIGNORE_FILE}`)
+      .catch(() => '');
+    const fromIgnore = parseIgnorePatterns(ignoreContent);
+    const matcher = createGlobMatcher([...config.excludePaths, ...fromIgnore]);
+    const res = collectAndFilter(
+      rawDiff,
+      {
+        maxDiffChars: config.maxDiffChars,
+        excludePaths: config.excludePaths,
+        redalertIgnore: fromIgnore,
+      },
+      matcher,
+    );
+
+    if (res.filteredDiff.trim().length === 0 || res.files.length === 0) {
+      const fails = shouldFail('NONE', config.failOn);
+      const decision = toOutputDecision(fails ? 'REQUEST_CHANGES' : 'APPROVE');
+      applyOutputs(deps, '', 0, 'NONE', decision);
+      await deps.writeSummary(
+        renderSummary({
+          findings: [],
+          highestSeverity: 'NONE',
+          reviewDecision: decision,
+          excludedFiles: res.excludedFiles,
+          truncatedFiles: res.truncatedFiles,
+          skippedEmptyDiff: true,
+          provider: config.provider,
+        }),
+      );
+      if (fails) {
+        deps.setFailed(redactor.redact('Highest severity NONE meets the fail-on threshold.'));
+      }
+      return { kind: 'completed', failed: fails, highestSeverity: 'NONE' };
+    }
+
+    const slice = await sliceContext(deps, redactor, matcher, config, res.files, res.filteredDiff.length);
+
+    const prRef = context.pr;
+    const adapter = await gitProvider(config);
+    let existingThreads: readonly ExistingThread[] = [];
+    try {
+      existingThreads = await adapter.readThreads(prRef);
+    } catch (error) {
+      deps.warning(redactor.redact(`Could not read existing review threads: ${errorText(error)}`));
+    }
+
+    const apiClient = new ApiClient({
+      baseUrl: config.apiUrl,
+      apiKey: config.saasApiKey,
+      fetch: deps.fetch,
+      clock: deps.clock,
+      logger: loggerFrom(deps, redactor),
+      maxDiffChars: config.maxDiffChars,
+      maxContextChars: config.maxContextChars,
+    });
+
+    const request = buildRequest(
+      config,
+      `${context.owner}/${context.repo}`,
+      context.prNumber,
+      context.headSha,
+      context.baseSha,
+      res.filteredDiff,
+      slice.items,
+      existingThreads,
+    );
+
+    const analysis: AnalysisResult = await apiClient.analyze(request);
+    if (analysis.status === 'FAILED' || analysis.status === 'LLM_OVERRIDE_REJECTED') {
+      throw new ActionError(
+        ActionErrorCode.VALIDATION,
+        `Analysis finished with terminal status ${analysis.status}.`,
+      );
+    }
+
+    const highest =
+      analysis.highestSeverity ?? computeHighestSeverity(analysis.findings);
+    const fails = shouldFail(highest, config.failOn);
+    const findings = analysis.findings ?? [];
+    const plan = planReview({
+      findings,
+      existingThreads,
+      files: res.files,
+      maxInlineComments: config.maxInlineComments,
+      autoResolve: config.autoResolve,
+      failOn: config.failOn,
+      headSha: context.headSha,
+    });
+    const decision = toOutputDecision(plan.decision);
+    const activeCount = findings.filter((f: Finding) => f.active).length;
+
+    applyOutputs(deps, analysis.analysisUuid, activeCount, highest, decision);
+    const outcome = await publishToProvider(
+      deps,
+      redactor,
+      adapter,
+      prRef,
+      plan,
+      context.headSha,
+      config.postCleanReview,
+    );
+    const summaryMarkdown = renderSummary({
+      analysisUuid: analysis.analysisUuid,
+      findings,
+      highestSeverity: highest,
+      reviewDecision: decision,
+      excludedFiles: res.excludedFiles,
+      truncatedFiles: res.truncatedFiles,
+      skippedEmptyDiff: false,
+      provider: config.provider,
+      outOfDiffFindings: plan.outOfDiffFindings,
+      ...(slice.items.length > 0 ? { contextSnippetsCount: slice.items.length, contextChars: slice.chars } : {}),
+      publish: {
+        threadsRead: existingThreads.length,
+        inlinePosted: outcome.posted ? plan.inlineComments.length : 0,
+        outOfDiffPosted: outcome.posted ? plan.outOfDiffFindings.length : 0,
+        duplicatesSkipped: plan.duplicatesSkipped.length,
+        threadsResolved: outcome.resolved,
+        publishDegraded: outcome.degraded,
+      },
+    });
+    await deps.writeSummary(summaryMarkdown);
+    await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
+
+    if (fails) {
+      deps.setFailed(
+        redactor.redact(`Highest severity ${highest} meets the fail-on threshold.`),
+      );
+    }
+    return { kind: 'completed', failed: fails, highestSeverity: highest };
+  } catch (error) {
+    const message = redactor.redact(toMessage(error));
+    deps.setFailed(message);
+    return { kind: 'error', message };
+  }
+}
+
+/**
+ * Builds `relatedContext[]` for the current diff. A slicing failure never changes the action
+ * outcome: it degrades to an empty slice with a redacted diagnostic warning.
+ */
+async function sliceContext(
+  deps: ActionDeps,
+  redactor: Redactor,
+  excludeMatcher: (path: string) => boolean,
+  config: ActionConfig,
+  files: readonly DiffFile[],
+  filteredDiffChars: number,
+): Promise<SliceResult> {
+  const empty: SliceResult = { items: [], chars: 0, skippedSensitive: 0, budgetExhausted: false };
+  if (config.maxContextChars === 0) {
+    return empty;
+  }
+  try {
+    return await sliceRelatedContext({
+      files,
+      filteredDiffChars,
+      maxContextChars: config.maxContextChars,
+      ...(config.maxTotalChars !== undefined ? { maxTotalChars: config.maxTotalChars } : {}),
+      workspace: deps.workspaceReader,
+      excludeMatcher,
+      redactor,
+      logger: {
+        info: (message) => deps.info(redactor.redact(message)),
+        warn: (message) =>
+          deps.warning(redactor.redact(`[${ActionErrorCode.CONTEXT_BUDGET}] ${message}`)),
+      },
+    });
+  } catch (error) {
+    deps.warning(
+      redactor.redact(
+        `[${ActionErrorCode.CONTEXT_BUDGET}] related context skipped: ${errorText(error)}`,
+      ),
+    );
+    return empty;
+  }
+}
+
+/** Extracts a printable message from an unknown thrown value. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Maps a `PublishOutcome.reason` to a human-readable degradation detail. Read-only/permission
+ * refusals must be actionable from the logs, so each known reason gets its own explanation.
+ */
+export function degradationDetail(reason: PublishOutcome['reason']): string {
+  switch (reason) {
+    case 'forbidden':
+      return 'forbidden; the token lacks permission to write reviews on this repository';
+    case 'not-allowed-approve':
+      return 'approval rejected; the token cannot approve its own pull request';
+    case 'not-allowed-resolve':
+      return 'thread resolution rejected; the token cannot resolve review threads';
+    case 'position-rejected':
+      return 'position rejected; inline comments could not be anchored and were routed to the summary';
+    case undefined:
+      return 'unknown reason';
+    default:
+      return String(reason);
+  }
+}
+
+/**
+ * Publishes the plan through the git provider. Each write is isolated: a failure is reported as a
+ * redacted warning and never changes the action outcome, which is decided by `fail-on` alone.
+ */
+async function publishToProvider(
+  deps: ActionDeps,
+  redactor: Redactor,
+  provider: GitProviderAdapter,
+  prRef: PrRef,
+  plan: ReviewPlan,
+  headSha: string,
+  postCleanReview: boolean,
+): Promise<{ posted: boolean; degraded: boolean; resolved: number }> {
+  const warn = (error: unknown): void => {
+    deps.warning(redactor.redact(errorText(error)));
+  };
+
+  const shouldPublish =
+    plan.hasChanges || (postCleanReview && plan.decision === 'APPROVE');
+  let posted = false;
+  let degraded = false;
+  if (shouldPublish) {
+    try {
+      const outcome = await provider.publishReview(prRef, plan);
+      posted = outcome.posted;
+      degraded = outcome.degraded;
+      if (outcome.degraded) {
+        deps.warning(
+          redactor.redact(`Review publication was degraded (${degradationDetail(outcome.reason)}).`),
+        );
+      }
+    } catch (error) {
+      warn(error);
+    }
+  }
+
+  let resolved = 0;
+  for (const thread of plan.toResolve) {
+    try {
+      if ((await provider.resolveThread(prRef, thread, headSha)) !== 'skipped') {
+        resolved += 1;
+      }
+    } catch (error) {
+      warn(error);
+    }
+  }
+
+  return { posted, degraded, resolved };
+}
+
+/** Upserts the `<!-- rca-summary -->` comment, isolated so a refusal never fails the action. */
+async function upsertProviderSummary(
+  deps: ActionDeps,
+  redactor: Redactor,
+  provider: GitProviderAdapter,
+  prRef: PrRef,
+  summaryMarkdown: string,
+): Promise<void> {
+  try {
+    await provider.upsertSummary(prRef, redactor.redact(summaryMarkdown));
+  } catch (error) {
+    deps.warning(redactor.redact(errorText(error)));
+  }
+}
+
+/** Wraps the runner logger so nothing it emits can carry a raw secret. */
+function loggerFrom(deps: ActionDeps, redactor: Redactor): Logger {
+  return {
+    info: (message) => {
+      deps.info(redactor.redact(message));
+    },
+    warn: (message) => {
+      deps.warning(redactor.redact(message));
+    },
+  };
+}
+
+/**
+ * GitHub Actions entrypoint. Builds the real runner dependencies (lazily, so the
+ * pure orchestration layer never imports `@actions/core` at module load) and runs
+ * the action, converting any uncaught error into a redacted `setFailed`.
+ */
+export async function run(): Promise<void> {
+  const { createRunnerDeps } = await import('./runner_deps.js');
+  await runAction(await createRunnerDeps());
+}

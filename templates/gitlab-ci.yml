@@ -1,0 +1,46 @@
+# Red Alert Bot - reusable GitLab CI template.
+#
+# Consumer usage (.gitlab-ci.yml of the customer project):
+#
+#   include:
+#     - remote: 'https://raw.githubusercontent.com/redalertbotai/red-alert-bot-action/v1/templates/gitlab-ci.yml'
+#
+#   redalert-review:
+#     extends: .redalert
+#     rules:
+#       - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+#
+# Required CI/CD variables in the consumer project (set them as "Masked"):
+#   REDALERT_API_KEY        -> INPUT_SAAS-API-KEY
+#   GITLAB_TOKEN            -> INPUT_GITLAB-TOKEN (optional; falls back to CI_JOB_TOKEN)
+#
+# Optional variables:
+#   REDALERT_FAIL_ON        -> INPUT_FAIL-ON (critical, high, medium, low or none; default: high)
+#   REDALERT_LLM_BASE_URL   -> INPUT_LLM-BASE-URL  \
+#   REDALERT_LLM_API_KEY    -> INPUT_LLM-API-KEY    }  BYOK: all three are required together
+#   REDALERT_LLM_MODEL      -> INPUT_LLM-MODEL     /
+#
+# Token masking: GITLAB_TOKEN and CI_JOB_TOKEN are referenced only inside the
+# variables: block below. They are never echoed or interpolated in script:, so their
+# values do not appear in job logs. Keep them out of rules: and before_script: as well.
+#
+# The job runs the pre-built bundle (dist/index.js) of the pinned v1 tag, so consumers
+# need neither Node dependencies nor a build step; the image only needs git.
+
+.redalert:
+  image: node:20-alpine
+  stage: test
+  variables:
+    GIT_DEPTH: "0"
+    INPUT_SAAS-API-KEY: $REDALERT_API_KEY
+    INPUT_GITLAB-TOKEN: ${GITLAB_TOKEN:-$CI_JOB_TOKEN}
+    INPUT_LLM-BASE-URL: $REDALERT_LLM_BASE_URL
+    INPUT_LLM-API-KEY: $REDALERT_LLM_API_KEY
+    INPUT_LLM-MODEL: $REDALERT_LLM_MODEL
+    INPUT_FAIL-ON: $REDALERT_FAIL_ON
+    INPUT_PROVIDER: gitlab
+  before_script:
+    - apk add --no-cache git
+    - git clone --depth 1 --branch v1 https://github.com/redalertbotai/red-alert-bot-action.git redalert-action
+  script:
+    - node redalert-action/dist/index.js
