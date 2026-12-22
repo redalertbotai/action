@@ -15,7 +15,7 @@ import {
 } from '../domain/fingerprint';
 import type { ExistingThread, InlineComment, PublishOutcome, ReviewPlan } from '../domain/models';
 import { buildReviewBody } from '../domain/review_planner';
-import type { GitProviderAdapter, PrRef, ResolveOutcome } from './git_provider';
+import type { GitProviderAdapter, PrRef, PublishOptions, ResolveOutcome } from './git_provider';
 
 /** Structural subset of the Octokit client used by the adapter. */
 export interface GitHubClient {
@@ -28,6 +28,23 @@ export interface GitHubClient {
         event: 'APPROVE' | 'COMMENT' | 'REQUEST_CHANGES';
         body: string;
         comments: readonly { path: string; line: number; side: 'RIGHT'; body: string }[];
+      }): Promise<unknown>;
+      updateReview(params: {
+        owner: string;
+        repo: string;
+        pull_number: number;
+        review_id: number;
+        body: string;
+      }): Promise<unknown>;
+      createReviewComment(params: {
+        owner: string;
+        repo: string;
+        pull_number: number;
+        commit_id: string;
+        path: string;
+        line: number;
+        side: 'RIGHT';
+        body: string;
       }): Promise<unknown>;
       createReplyForReviewComment(params: {
         owner: string;
@@ -123,9 +140,30 @@ interface RestReviewComment {
   readonly in_reply_to_id?: number | null;
 }
 
-interface RestIssueComment {
+interface RestReview {
   readonly id: number;
   readonly body?: string | null;
+  readonly state?: string | null;
+}
+
+/** Recognizes consolidated reviews and legacy review bodies written before the marker existed. */
+function isBotReviewBody(body: string | null | undefined): boolean {
+  if (isSummaryComment(body ?? undefined)) {
+    return true;
+  }
+  return /^### Red Alert Bot review(?:\r?\n|$)/.test((body ?? '').trimStart());
+}
+
+/** Maps the action decision to the GitHub review state used on create/compare. */
+function reviewStateFor(decision: ReviewPlan['decision']): string {
+  switch (decision) {
+    case 'APPROVE':
+      return 'APPROVED';
+    case 'REQUEST_CHANGES':
+      return 'CHANGES_REQUESTED';
+    default:
+      return 'COMMENTED';
+  }
 }
 
 /** Provider-neutral view of one review thread, produced by both read paths. */
@@ -205,6 +243,7 @@ export interface GitHubProviderAdapterOptions {
 
 /** GitHub adapter backed by GraphQL (threads) and REST (reviews, comments). */
 export class GitHubProviderAdapter implements GitProviderAdapter {
+  readonly summaryInReview = true;
   private writable = true;
   private readonly client: GitHubClient;
   private readonly logger: Logger;
@@ -230,8 +269,12 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
     }
   }
 
-  async publishReview(pr: PrRef, plan: ReviewPlan): Promise<PublishOutcome> {
-    if (!plan.hasChanges) {
+  async publishReview(
+    pr: PrRef,
+    plan: ReviewPlan,
+    options?: PublishOptions,
+  ): Promise<PublishOutcome> {
+    if (!plan.hasChanges && options?.cleanReview !== true) {
       return { posted: false, degraded: false };
     }
     if (!this.writable) {
@@ -240,6 +283,50 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
 
     const body = buildReviewBody(plan.outOfDiffFindings);
     const comments = toInlineComments(plan.inlineComments);
+    let existing: RestReview | undefined;
+    try {
+      existing = await this.findSummaryReview(pr);
+    } catch (error) {
+      return this.handleWriteFailure(error);
+    }
+
+    // The review body can be updated in place. New inline comments are posted
+    // individually when the head SHA is available, so the review is not duplicated.
+    // GitHub cannot change a review's state in place; a verdict transition still
+    // requires a new review.
+    if (
+      existing !== undefined &&
+      existing.state === reviewStateFor(plan.decision) &&
+      (comments.length === 0 || options?.commitId !== undefined)
+    ) {
+      try {
+        await this.client.rest.pulls.updateReview({
+          owner: pr.owner,
+          repo: pr.repo,
+          pull_number: pr.number,
+          review_id: existing.id,
+          body,
+        });
+        if (options?.commitId !== undefined) {
+          for (const comment of comments) {
+            await this.client.rest.pulls.createReviewComment({
+              owner: pr.owner,
+              repo: pr.repo,
+              pull_number: pr.number,
+              commit_id: options.commitId,
+              path: comment.path,
+              line: comment.line,
+              side: comment.side,
+              body: comment.body,
+            });
+          }
+        }
+        return { posted: true, degraded: false };
+      } catch (error) {
+        return this.handleWriteFailure(error);
+      }
+    }
+
     try {
       await this.createReview(pr, plan.decision, body, comments);
       return { posted: true, degraded: false };
@@ -301,26 +388,17 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
       return;
     }
     try {
-      const comments = await this.client.paginate<RestIssueComment>(
-        'GET /repos/{owner}/{repo}/issues/{issue_number}/comments',
-        { owner: pr.owner, repo: pr.repo, issue_number: pr.number, per_page: 100 },
-      );
-      const existing = comments.find((comment) => isSummaryComment(comment.body ?? undefined));
-      if (existing !== undefined) {
-        await this.client.rest.issues.updateComment({
-          owner: pr.owner,
-          repo: pr.repo,
-          comment_id: existing.id,
-          body,
-        });
-      } else {
-        await this.client.rest.issues.createComment({
-          owner: pr.owner,
-          repo: pr.repo,
-          issue_number: pr.number,
-          body,
-        });
+      const existing = await this.findSummaryReview(pr);
+      if (existing === undefined) {
+        return;
       }
+      await this.client.rest.pulls.updateReview({
+        owner: pr.owner,
+        repo: pr.repo,
+        pull_number: pr.number,
+        review_id: existing.id,
+        body,
+      });
     } catch (error) {
       if (statusOf(error) === 403) {
         this.handleWriteFailure(error);
@@ -328,6 +406,21 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
       }
       throw error;
     }
+  }
+
+  /** Finds the latest bot review carrying the consolidated summary marker (or legacy header). */
+  private async findSummaryReview(pr: PrRef): Promise<RestReview | undefined> {
+    const reviews = await this.client.paginate<RestReview>(
+      'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews',
+      { owner: pr.owner, repo: pr.repo, pull_number: pr.number, per_page: 100 },
+    );
+    let found: RestReview | undefined;
+    for (const review of reviews) {
+      if (isBotReviewBody(review.body)) {
+        found = review;
+      }
+    }
+    return found;
   }
 
   private async createReview(

@@ -14,16 +14,26 @@ export interface PrRef {
 /** Result of resolving a thread: closed natively, answered with a marker reply, or nothing possible. */
 export type ResolveOutcome = 'resolved' | 'replied' | 'skipped';
 
+/** Options for a review publication. */
+export interface PublishOptions {
+  /** Allow a review with no findings when `post-clean-review` is enabled. */
+  readonly cleanReview?: boolean;
+  /** Head commit SHA, required to attach new inline comments to an existing review. */
+  readonly commitId?: string;
+}
+
 /** Port used by the orchestrator to read and publish review state. */
 export interface GitProviderAdapter {
   /** Reads bot threads (GraphQL first, REST fallback) and maps them to `ExistingThread[]`. */
   readThreads(pr: PrRef): Promise<readonly ExistingThread[]>;
   /** Publishes the plan as a single consolidated review. Never throws on a 403. */
-  publishReview(pr: PrRef, plan: ReviewPlan): Promise<PublishOutcome>;
+  publishReview(pr: PrRef, plan: ReviewPlan, options?: PublishOptions): Promise<PublishOutcome>;
   /** Resolves a thread natively, or replies with a resolution marker as fallback. */
   resolveThread(pr: PrRef, thread: ExistingThread, headSha: string): Promise<ResolveOutcome>;
-  /** Creates or updates the PR summary comment (`<!-- rca-summary -->`). */
+  /** Updates the provider summary block (review body on GitHub, note on GitLab). */
   upsertSummary(pr: PrRef, body: string): Promise<void>;
+  /** `true` when the summary is rendered inside the main review instead of a separate comment. */
+  readonly summaryInReview?: boolean;
   /** `false` once a write has been refused with 403 (e.g. read-only fork token). */
   readonly canWrite: boolean;
 }

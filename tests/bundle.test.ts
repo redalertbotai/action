@@ -205,6 +205,7 @@ describe('dynamic payload budget contract', () => {
       prNumber: 1,
       commitSha: 'b'.repeat(40),
       filteredDiff: 'x'.repeat(11),
+      language: 'auto',
       relatedContext: [],
       existingThreads: [],
     };

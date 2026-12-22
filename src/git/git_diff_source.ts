@@ -17,6 +17,8 @@ export interface PullRequestEventPayload {
   pull_request?: {
     base?: { sha?: string | undefined } | undefined;
     head?: { sha?: string | undefined } | undefined;
+    title?: string | null | undefined;
+    body?: string | null | undefined;
   } | undefined;
 }
 

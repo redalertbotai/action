@@ -16,6 +16,7 @@
 #
 # Optional variables:
 #   REDALERT_FAIL_ON        -> INPUT_FAIL-ON (critical, high, medium, low or none; default: high)
+#   REDALERT_LANGUAGE       -> INPUT_LANGUAGE (auto or a BCP-47 tag such as pt-BR; default: auto)
 #   REDALERT_LLM_BASE_URL   -> INPUT_LLM-BASE-URL  \
 #   REDALERT_LLM_API_KEY    -> INPUT_LLM-API-KEY    }  BYOK: all three are required together
 #   REDALERT_LLM_MODEL      -> INPUT_LLM-MODEL     /
@@ -38,6 +39,7 @@
     INPUT_LLM-API-KEY: $REDALERT_LLM_API_KEY
     INPUT_LLM-MODEL: $REDALERT_LLM_MODEL
     INPUT_FAIL-ON: $REDALERT_FAIL_ON
+    INPUT_LANGUAGE: ${REDALERT_LANGUAGE:-auto}
     INPUT_PROVIDER: gitlab
   before_script:
     - apk add --no-cache git

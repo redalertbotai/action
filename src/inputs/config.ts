@@ -36,6 +36,7 @@ export interface RawInputs {
   readonly maxInlineComments?: string;
   readonly autoResolve?: string;
   readonly postCleanReview?: string;
+  readonly language?: string;
 }
 
 const DEFAULT_FAIL_ON: FailOn = 'high';
@@ -45,6 +46,7 @@ const DEFAULT_MAX_CONTEXT_CHARS = 100_000;
 const DEFAULT_MAX_INLINE_COMMENTS = 25;
 const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;
+const DEFAULT_LANGUAGE = 'auto';
 const DEFAULT_GITLAB_URL = 'https://gitlab.com/api/v4';
 const DEFAULT_GITLAB_AUTH: GitLabAuthMode = 'private-token';
 const GITLAB_AUTH_MODES: readonly GitLabAuthMode[] = ['private-token', 'job-token'];
@@ -52,6 +54,8 @@ const MAX_RUNNER_BUDGET_CHARS = 2_000_000;
 const FAIL_ON_VALUES: readonly FailOn[] = ['critical', 'high', 'medium', 'low', 'none'];
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
 const DIGITS_ONLY = /^\d+$/;
+const BCP47_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+const MAX_LANGUAGE_CHARS = 16;
 
 function invalidInput(message: string): ActionError {
   return new ActionError(ActionErrorCode.INVALID_INPUT, message);
@@ -149,6 +153,18 @@ export function ensureHttps(rawUrl: string, name: string): string {
     ActionErrorCode.INSECURE_URL,
     `${name} must use https (scheme "${url.protocol}", host "${url.hostname}"); http is allowed only for localhost or 127.0.0.1`,
   );
+}
+
+/** Validates `language`: blank yields `auto`; otherwise `auto` or a bounded BCP-47 tag. */
+function parseLanguage(value: string | undefined): string {
+  const normalized = normalize(value);
+  if (normalized === undefined || normalized.toLowerCase() === DEFAULT_LANGUAGE) {
+    return DEFAULT_LANGUAGE;
+  }
+  if (normalized.length > MAX_LANGUAGE_CHARS || !BCP47_PATTERN.test(normalized)) {
+    throw invalidInput("language must be 'auto' or a BCP-47 tag such as 'pt-BR', 'en' or 'es'");
+  }
+  return normalized;
 }
 
 /** Splits the multiline or comma-separated `exclude-paths` input, trimming entries and dropping empty ones. */
@@ -267,6 +283,7 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     'post-clean-review',
     DEFAULT_POST_CLEAN_REVIEW,
   );
+  const language = parseLanguage(raw.language);
 
   return {
     saasApiKey,
@@ -281,6 +298,7 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     maxInlineComments,
     autoResolve,
     postCleanReview,
+    language,
     ...(llmOverride !== undefined ? { llmOverride } : {}),
   };
 }

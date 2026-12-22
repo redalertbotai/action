@@ -11,8 +11,11 @@
 /** Name of the hidden finding anchor (`<!-- rca-finding: <fingerprint> -->`). */
 export const FINDING_MARKER = 'rca-finding';
 
-/** Name of the hidden summary anchor (`<!-- rca-summary -->`). */
+/** Name of the hidden summary anchor used by issue/note summaries (`<!-- rca-summary -->`). */
 export const SUMMARY_MARKER = 'rca-summary';
+
+/** Hidden anchor carried by the consolidated PR review body. */
+export const REVIEW_SUMMARY_MARKER = '<!-- red-alert-bot-summary -->';
 
 /** Characters allowed in a marker value. Anything else is stripped when formatting. */
 const MARKER_VALUE_CHARSET = /[^A-Za-z0-9:_-]/g;
@@ -98,12 +101,12 @@ export function formatFindingMarker(fingerprint: string, ruleId?: string): strin
   return `<!-- ${FINDING_MARKER}: ${safeFingerprint} ruleId=${safeRuleId} -->`;
 }
 
-/** Returns `true` when the body carries the summary anchor `<!-- rca-summary -->`. */
+/** Returns `true` when the body carries a summary anchor (legacy or consolidated review). */
 export function isSummaryComment(body: string | undefined): boolean {
   if (typeof body !== 'string') {
     return false;
   }
-  return /<!--\s*rca-summary\s*-->/.test(body);
+  return /<!--\s*(?:rca-summary|red-alert-bot-summary)\s*-->/.test(body);
 }
 
 /**

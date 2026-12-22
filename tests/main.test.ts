@@ -36,6 +36,8 @@ const EVENT = {
   pull_request: {
     base: { sha: 'a'.repeat(40) },
     head: { sha: 'b'.repeat(40) },
+    title: 'Add safe endpoint',
+    body: 'Adds a new endpoint and its tests.',
   },
 };
 
@@ -102,6 +104,7 @@ function makeGitProvider(
     threads?: readonly ExistingThread[];
     publishOutcome?: PublishOutcome;
     canWrite?: boolean;
+    summaryInReview?: boolean;
   } = {},
 ): FakeGitProvider {
   const readThreads = vi.fn(() => Promise.resolve(options.threads ?? []));
@@ -115,6 +118,9 @@ function makeGitProvider(
     publishReview,
     resolveThread,
     upsertSummary,
+    ...(options.summaryInReview !== undefined
+      ? { summaryInReview: options.summaryInReview }
+      : {}),
     canWrite: options.canWrite ?? true,
   };
   return { provider, readThreads, publishReview, resolveThread, upsertSummary };
@@ -554,6 +560,16 @@ describe('runAction', () => {
     expect(git.upsertSummary).toHaveBeenCalledTimes(1);
   });
 
+  it('skips the GitHub summary when no review is posted', async () => {
+    const git = makeGitProvider({ summaryInReview: true });
+    const { deps } = makeDeps({ gitProvider: git.provider });
+
+    await runAction(deps);
+
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.upsertSummary).not.toHaveBeenCalled();
+  });
+
   it('posts a clean APPROVE review when post-clean-review is enabled', async () => {
     const git = makeGitProvider();
     const { deps, outputs } = makeDeps({ gitProvider: git.provider });
@@ -563,6 +579,11 @@ describe('runAction', () => {
     await runAction(deps);
 
     expect(git.publishReview).toHaveBeenCalledTimes(1);
+    expect(git.publishReview).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      { cleanReview: true, commitId: 'b'.repeat(40) },
+    );
     expect(outputs['review-decision']).toBe('APPROVED');
   });
 
@@ -675,7 +696,10 @@ describe('related context integration', () => {
         'commitSha',
         'existingThreads',
         'filteredDiff',
+        'language',
         'prNumber',
+        'pr_description',
+        'pr_title',
         'provider',
         'relatedContext',
         'repoSlug',
@@ -683,8 +707,43 @@ describe('related context integration', () => {
     );
     expect(body['provider']).toBe('GITHUB');
     expect(body['commitSha']).toBe('b'.repeat(40));
+    expect(body['language']).toBe('auto');
+    expect(body['pr_title']).toBe('Add safe endpoint');
+    expect(body['pr_description']).toBe('Adds a new endpoint and its tests.');
     expect(body).not.toHaveProperty('baseSha');
     expect(body).not.toHaveProperty('headSha');
+  });
+
+  it('sends the configured language instead of auto', async () => {
+    const { deps, fetchBodies } = makeDeps();
+    deps.getInput = (name) =>
+      name === 'language' ? 'pt-BR' : (INPUTS[name] ?? '');
+    await runAction(deps);
+
+    expect(requestBody(fetchBodies)['language']).toBe('pt-BR');
+  });
+
+  it('redacts and truncates PR title and description before submitting', async () => {
+    const { deps, fetchBodies } = makeDeps();
+    deps.readTextFile = (filePath) =>
+      Promise.resolve(
+        filePath === EVENT_PATH
+          ? JSON.stringify({
+              ...EVENT,
+              pull_request: {
+                ...EVENT.pull_request,
+                title: `Title ${SAAS_KEY}`,
+                body: `${SAAS_KEY} ${'x'.repeat(5_000)}`,
+              },
+            })
+          : '',
+      );
+    await runAction(deps);
+
+    const body = requestBody(fetchBodies);
+    expect(body['pr_title']).toBe('Title ***');
+    expect(String(body['pr_description']).startsWith('*** ')).toBe(true);
+    expect(String(body['pr_description']).length).toBe(4_000);
   });
 
   it('reports context counters in the review summary', async () => {

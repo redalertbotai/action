@@ -57,6 +57,12 @@ describe('templates/gitlab-ci.yml', () => {
     expect(blockLines('variables')).toContain('    INPUT_FAIL-ON: $REDALERT_FAIL_ON');
   });
 
+  it('maps REDALERT_LANGUAGE to INPUT_LANGUAGE with an auto default', () => {
+    expect(blockLines('variables')).toContain(
+      '    INPUT_LANGUAGE: ${REDALERT_LANGUAGE:-auto}',
+    );
+  });
+
   it('runs the bundled entrypoint from the cloned v1 action', () => {
     expect(blockLines('script')).toEqual(['    - node redalert-action/dist/index.js']);
     expect(blockLines('before_script')).toContain(

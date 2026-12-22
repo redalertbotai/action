@@ -1,3 +1,4 @@
+import { REVIEW_SUMMARY_MARKER } from '../domain/fingerprint.js';
 import type { Finding, GitProviderName, NewReviewDecision, Severity } from '../domain/models.js';
 
 /** Counters describing how a review run was published. All optional; omitted rows are not rendered. */
@@ -86,7 +87,7 @@ function fileSection(title: string, files: readonly string[]): string[] {
 
 /** Renders a deterministic markdown summary. Contains only counts and file names, never diff content. */
 export function renderSummary(input: SummaryInput): string {
-  const lines: string[] = ['## Red Alert Bot review', ''];
+  const lines: string[] = [REVIEW_SUMMARY_MARKER, '## Red Alert Bot review', ''];
   const providerLabel = providerDisplayName(input.provider);
   if (providerLabel !== undefined) {
     lines.push(`- Provider: ${providerLabel}`);

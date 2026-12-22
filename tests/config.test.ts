@@ -50,6 +50,7 @@ describe('parseConfig defaults', () => {
       maxInlineComments: 25,
       autoResolve: true,
       postCleanReview: false,
+      language: 'auto',
     });
     expect(config).not.toHaveProperty('llmOverride');
   });
@@ -106,6 +107,31 @@ describe('required inputs', () => {
     expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
     expect(error.message).toContain('github-token');
   });
+});
+
+describe('language validation', () => {
+  it('defaults to auto and accepts BCP-47 tags', () => {
+    expect(parseConfig(BASE).language).toBe('auto');
+    expect(parseConfig({ ...BASE, language: '  ' }).language).toBe('auto');
+    expect(parseConfig({ ...BASE, language: 'AUTO' }).language).toBe('auto');
+    for (const value of ['pt-BR', 'en', 'es', 'eng', 'zh-Hant-TW', 'es-419', 'de-CH-1996']) {
+      expect(parseConfig({ ...BASE, language: value }).language).toBe(value);
+    }
+  });
+
+  it('trims valid tags', () => {
+    expect(parseConfig({ ...BASE, language: ' pt-BR ' }).language).toBe('pt-BR');
+  });
+
+  it.each(['pt_BR', 'english language', 'x', 'en-', '-en', 'a'.repeat(36), 'en--US', 'en-US-u-ca-gregory', 'ab-C'])(
+    'rejects invalid value %s with INVALID_INPUT without echoing it',
+    (value) => {
+      const error = errorOf(() => parseConfig({ ...BASE, language: value }));
+      expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+      expect(error.message).toContain('language');
+      expect(error.message).not.toContain(value);
+    },
+  );
 });
 
 describe('fail-on validation', () => {

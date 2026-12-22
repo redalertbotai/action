@@ -4,7 +4,7 @@
  * final review verdict. Zero I/O: no `@actions/*`, no `picomatch`, no HTTP, no clock.
  */
 
-import { formatFindingMarker } from './fingerprint';
+import { REVIEW_SUMMARY_MARKER, formatFindingMarker } from './fingerprint';
 import {
   rank,
   type DiffFile,
@@ -224,7 +224,7 @@ export function buildReviewBody(findings: readonly Finding[], summaryUuid?: stri
     summaryUuid === undefined
       ? ''
       : `\n\n_Analysis: ${String(summaryUuid).replace(UUID_CHARSET, '').slice(0, MAX_UUID_CHARS)}_`;
-  const header = '### Red Alert Bot review\n';
+  const header = `${REVIEW_SUMMARY_MARKER}\n### Red Alert Bot review\n`;
   const budget = MAX_REVIEW_BODY_CHARS - header.length - footer.length;
 
   const sections: string[] = [];

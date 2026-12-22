@@ -55,6 +55,7 @@ const request: AnalysisRequest = {
   prNumber: 7,
   commitSha: 'b'.repeat(40),
   filteredDiff: 'diff --git a/x b/x\n',
+  language: 'auto',
   relatedContext: [],
   existingThreads: [],
 };
