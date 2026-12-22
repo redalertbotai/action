@@ -199,13 +199,15 @@ export interface ActionConfig {
   readonly maxInlineComments: number;
   readonly autoResolve: boolean;
   readonly postCleanReview: boolean;
+  /** Whether the root README.md may be appended to relatedContext when budget allows. */
+  readonly includeReadme: boolean;
   /** Analysis language: `auto` or a BCP-47 tag such as `pt-BR`, `en` or `es`. */
   readonly language: string;
   readonly llmOverride?: LlmOverride;
 }
 
-/** Relation between a context snippet and the changed code: a definition it depends on, or a caller of it. */
-export type ContextRelation = 'definition' | 'caller';
+/** Relation between a context snippet and the changed code: a definition, a caller, or the root README. */
+export type ContextRelation = 'definition' | 'caller' | 'readme';
 
 /**
  * A connected code snippet produced by the call-graph slicer.

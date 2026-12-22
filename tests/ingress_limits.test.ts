@@ -1,0 +1,190 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  fetchIngressLimits,
+  parseIngressLimits,
+  INGRESS_LIMITS_PATH,
+} from '../src/client/ingress_limits';
+import {
+  PAYLOAD_ENVELOPE_SAFETY_MARGIN_CHARS,
+  resolveIngressLimits,
+  type ConfiguredIngressLimits,
+  type IngressLimits,
+} from '../src/domain/ingress_limits';
+import type { FetchLike } from '../src/client/api_client';
+
+const SERVER_LIMITS: IngressLimits = {
+  maxDiffChars: 200_000,
+  maxPayloadChars: 650_000,
+  maxRelatedContextItems: 30,
+  maxRelatedContextChars: 60_000,
+};
+
+const CONFIGURED: ConfiguredIngressLimits = {
+  maxDiffChars: 200_000,
+  maxContextChars: 60_000,
+  maxContextItems: 30,
+};
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('parseIngressLimits', () => {
+  it('accepts the documented response shape', () => {
+    expect(parseIngressLimits(SERVER_LIMITS)).toEqual(SERVER_LIMITS);
+  });
+
+  it.each([
+    [null],
+    [[]],
+    [{}],
+    [{ ...SERVER_LIMITS, maxDiffChars: '200000' }],
+    [{ ...SERVER_LIMITS, maxPayloadChars: -1 }],
+    [{ ...SERVER_LIMITS, maxRelatedContextItems: 1.5 }],
+    [{ ...SERVER_LIMITS, maxRelatedContextChars: Number.NaN }],
+  ])('rejects malformed payload %j', (payload) => {
+    expect(parseIngressLimits(payload)).toBeNull();
+  });
+});
+
+describe('resolveIngressLimits', () => {
+  it('uses configured limits when discovery is unavailable', () => {
+    expect(resolveIngressLimits(CONFIGURED)).toEqual(CONFIGURED);
+  });
+
+  it('keeps configured values when the server limits are larger', () => {
+    const effective = resolveIngressLimits(CONFIGURED, {
+      maxDiffChars: 300_000,
+      maxPayloadChars: 900_000,
+      maxRelatedContextItems: 50,
+      maxRelatedContextChars: 90_000,
+    });
+    expect(effective).toEqual(CONFIGURED);
+  });
+
+  it('clamps to smaller server limits', () => {
+    const effective = resolveIngressLimits(CONFIGURED, {
+      maxDiffChars: 120_000,
+      maxPayloadChars: 650_000,
+      maxRelatedContextItems: 12,
+      maxRelatedContextChars: 20_000,
+    });
+    expect(effective).toEqual({
+      maxDiffChars: 120_000,
+      maxContextChars: 20_000,
+      maxContextItems: 12,
+    });
+  });
+
+  it('reserves envelope margin inside maxPayloadChars', () => {
+    const effective = resolveIngressLimits(CONFIGURED, {
+      maxDiffChars: 200_000,
+      maxPayloadChars: 100_000,
+      maxRelatedContextItems: 30,
+      maxRelatedContextChars: 60_000,
+    });
+    expect(effective.maxDiffChars + effective.maxContextChars).toBeLessThanOrEqual(
+      100_000 - PAYLOAD_ENVELOPE_SAFETY_MARGIN_CHARS,
+    );
+    expect(effective.maxDiffChars).toBeGreaterThan(0);
+  });
+
+  it('also clamps a configured maxTotalChars to the effective combined ceiling', () => {
+    const effective = resolveIngressLimits(
+      { ...CONFIGURED, maxTotalChars: 500_000 },
+      { ...SERVER_LIMITS, maxDiffChars: 100_000, maxRelatedContextChars: 20_000 },
+    );
+    expect(effective.maxTotalChars).toBe(120_000);
+  });
+});
+
+describe('fetchIngressLimits', () => {
+  it('sends a Bearer GET without following redirects and parses the limits', async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetch: FetchLike = (url, init) => {
+      calls.push({ url, init });
+      return Promise.resolve(json(200, SERVER_LIMITS));
+    };
+
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com/',
+      apiKey: 'saas-key-SECRET',
+      fetch,
+    });
+
+    expect(result).toEqual({ kind: 'ok', limits: SERVER_LIMITS });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe(`https://api.example.com${INGRESS_LIMITS_PATH}`);
+    expect(calls[0]?.init.method).toBe('GET');
+    expect(calls[0]?.init.redirect).toBe('manual');
+    expect(calls[0]?.init.signal).toBeInstanceOf(AbortSignal);
+    const headers = calls[0]?.init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe('Bearer saas-key-SECRET');
+    expect(headers.Accept).toBe('application/json');
+  });
+
+  it('returns unavailable on 404 without throwing', async () => {
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      fetch: () => Promise.resolve(new Response('', { status: 404 })),
+    });
+    expect(result).toEqual({ kind: 'unavailable', reason: 'HTTP 404' });
+  });
+
+  it('returns unavailable on a 5xx response', async () => {
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      fetch: () => Promise.resolve(new Response('boom', { status: 503 })),
+    });
+    expect(result).toEqual({ kind: 'unavailable', reason: 'HTTP 503' });
+  });
+
+  it('returns unavailable on a redirect instead of following it', async () => {
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      fetch: () => Promise.resolve(new Response('', { status: 302, headers: { Location: 'http://insecure' } })),
+    });
+    expect(result.kind).toBe('unavailable');
+    expect(result.kind === 'unavailable' ? result.reason : '').toContain('redirect');
+  });
+
+  it('returns unavailable on network errors', async () => {
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      fetch: () => Promise.reject(new Error('offline')),
+    });
+    expect(result).toEqual({ kind: 'unavailable', reason: 'network error' });
+  });
+
+  it('returns unavailable on an invalid JSON body', async () => {
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      fetch: () => Promise.resolve(new Response('not-json', { status: 200 })),
+    });
+    expect(result).toEqual({ kind: 'unavailable', reason: 'invalid response' });
+  });
+
+  it('aborts and returns unavailable after the timeout', async () => {
+    const fetch = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>(() => {
+          void init;
+        }),
+    ) as unknown as FetchLike;
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      fetch,
+      timeoutMs: 10,
+    });
+    expect(result).toEqual({ kind: 'unavailable', reason: 'timeout' });
+  });
+});

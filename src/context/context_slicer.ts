@@ -17,7 +17,7 @@ const CALLER_RADIUS_LINES = 10;
 const MAX_CALLERS_PER_SYMBOL = 2;
 
 /** Sort rank of each relation: definitions are packed before callers. */
-const RELATION_ORDER: Readonly<Record<ContextRelation, number>> = { definition: 0, caller: 1 };
+const RELATION_ORDER: Readonly<Record<ContextRelation, number>> = { definition: 0, caller: 1, readme: 2 };
 
 /** Test sources are packed after production sources. */
 const TEST_PATH_PATTERN = /(^|\/)tests\/|\.test\.|_test\./;

@@ -84,6 +84,10 @@ inputs:
     description: 'Whether a clean review is posted when the analysis reports no findings (true or false).'
     required: false
     default: 'false'
+  include-readme:
+    description: 'Include the root README.md as the last related-context snippet when item and character budgets allow (true or false).'
+    required: false
+    default: 'true'
 
 outputs:
   analysis-uuid:

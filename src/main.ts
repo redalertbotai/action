@@ -1,10 +1,17 @@
 import { ApiClient } from './client/api_client.js';
 import type { AnalysisResult, FetchLike, Logger } from './client/api_client.js';
+import { fetchIngressLimits } from './client/ingress_limits.js';
+import { collectReadmeContext } from './context/readme_context.js';
 import { createGlobMatcher } from './diff_glob.js';
 import { sliceRelatedContext, type SliceResult } from './context/context_slicer.js';
 import type { WorkspaceReader } from './context/workspace_reader.js';
 import { collectAndFilter } from './domain/diff_filter.js';
 import { ActionError, ActionErrorCode } from './domain/errors.js';
+import {
+  resolveIngressLimits,
+  type EffectiveIngressLimits,
+  type IngressLimits,
+} from './domain/ingress_limits.js';
 import type { GitProviderAdapter, PrRef } from './adapters/git_provider.js';
 import {
   rank,
@@ -152,6 +159,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const autoResolve = opt('auto-resolve');
   const postCleanReview = opt('post-clean-review');
   const language = opt('language');
+  const includeReadme = opt('include-readme');
   const provider = opt('provider');
   const gitlabToken = opt('gitlab-token');
   const gitlabUrl = opt('gitlab-url');
@@ -177,7 +185,15 @@ function readRawInputs(deps: ActionDeps): RawInputs {
     ...(autoResolve !== undefined ? { autoResolve } : {}),
     ...(postCleanReview !== undefined ? { postCleanReview } : {}),
     ...(language !== undefined ? { language } : {}),
+    ...(includeReadme !== undefined ? { includeReadme } : {}),
   };
+}
+
+/** Limits applied when mapping internal snippets to the API wire shape. */
+export interface RelatedContextMappingLimits {
+  readonly maxItems: number;
+  readonly maxTotalChars: number;
+  readonly maxItemChars?: number;
 }
 
 function buildRequest(
@@ -190,6 +206,7 @@ function buildRequest(
   existingThreads: readonly ExistingThread[],
   prTitle: string | undefined,
   prDescription: string | undefined,
+  limits: EffectiveIngressLimits,
 ): AnalysisRequest {
   return {
     provider: config.provider === 'github' ? 'GITHUB' : 'GITLAB',
@@ -197,7 +214,10 @@ function buildRequest(
     prNumber,
     commitSha,
     filteredDiff,
-    relatedContext: toAnalysisRelatedContext(relatedContext),
+    relatedContext: toAnalysisRelatedContext(relatedContext, {
+      maxItems: limits.maxContextItems,
+      maxTotalChars: limits.maxContextChars,
+    }),
     existingThreads: toAnalysisThreads(existingThreads),
     language: config.language,
     ...(prTitle !== undefined ? { pr_title: prTitle } : {}),
@@ -209,20 +229,24 @@ function buildRequest(
 /** Maps internal context snippets to the API's `relatedContext[]` contract and limits. */
 export function toAnalysisRelatedContext(
   relatedContext: readonly RelatedContextItem[],
+  limits: Partial<RelatedContextMappingLimits> = {},
 ): AnalysisRelatedContextItem[] {
+  const maxItems = limits.maxItems ?? MAX_RELATED_CONTEXT_ITEMS;
+  const maxTotalChars = limits.maxTotalChars ?? MAX_RELATED_CONTEXT_TOTAL_CHARS;
+  const maxItemChars = limits.maxItemChars ?? MAX_RELATED_CONTEXT_ITEM_CHARS;
   const result: AnalysisRelatedContextItem[] = [];
   let totalChars = 0;
   for (const item of relatedContext) {
-    if (result.length >= MAX_RELATED_CONTEXT_ITEMS) {
+    if (result.length >= maxItems) {
       break;
     }
     const filePath = item.file.trim().slice(0, 500);
     const symbol = item.symbol.trim().slice(0, 256);
-    const content = item.snippet.slice(0, MAX_RELATED_CONTEXT_ITEM_CHARS);
+    const content = item.snippet.slice(0, maxItemChars);
     if (filePath.length === 0 || content.trim().length === 0) {
       continue;
     }
-    if (totalChars + content.length > MAX_RELATED_CONTEXT_TOTAL_CHARS) {
+    if (totalChars + content.length > maxTotalChars) {
       break;
     }
     result.push({
@@ -338,20 +362,27 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const context = resolveContext(deps.env, payload, provider);
 
     const rawDiff = await deps.diffSource.getDiff(context.baseSha, context.headSha);
+    const discovered =
+      rawDiff.trim().length > 0
+        ? await discoverIngressLimits(deps, redactor, config)
+        : undefined;
+    let limits = resolveIngressLimits(config, discovered);
     const ignoreContent = await deps
       .readTextFile(`${deps.env.GITHUB_WORKSPACE ?? deps.env.CI_PROJECT_DIR ?? '.'}/${REDALERTIGNORE_FILE}`)
       .catch(() => '');
     const fromIgnore = parseIgnorePatterns(ignoreContent);
     const matcher = createGlobMatcher([...config.excludePaths, ...fromIgnore]);
-    const res = collectAndFilter(
-      rawDiff,
-      {
-        maxDiffChars: config.maxDiffChars,
-        excludePaths: config.excludePaths,
-        redalertIgnore: fromIgnore,
-      },
-      matcher,
-    );
+    const filterWithLimits = (currentLimits: EffectiveIngressLimits) =>
+      collectAndFilter(
+        rawDiff,
+        {
+          maxDiffChars: currentLimits.maxDiffChars,
+          excludePaths: config.excludePaths,
+          redalertIgnore: fromIgnore,
+        },
+        matcher,
+      );
+    let res = filterWithLimits(limits);
 
     if (res.filteredDiff.trim().length === 0 || res.files.length === 0) {
       const fails = shouldFail('NONE', config.failOn);
@@ -374,7 +405,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       return { kind: 'completed', failed: fails, highestSeverity: 'NONE' };
     }
 
-    const slice = await sliceContext(deps, redactor, matcher, config, res.files, res.filteredDiff.length);
+    let slice = await prepareRelatedContext(deps, redactor, matcher, config, limits, res);
 
     const prRef = context.pr;
     const adapter = await gitProvider(config);
@@ -385,29 +416,40 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       deps.warning(redactor.redact(`Could not read existing review threads: ${errorText(error)}`));
     }
 
-    const apiClient = new ApiClient({
-      baseUrl: config.apiUrl,
-      apiKey: config.saasApiKey,
-      fetch: deps.fetch,
-      clock: deps.clock,
-      logger: loggerFrom(deps, redactor),
-      maxDiffChars: config.maxDiffChars,
-      maxContextChars: config.maxContextChars,
-    });
+    const repoSlug = `${context.owner}/${context.repo}`;
+    const prTitle = sanitizePrText(context.title, redactor);
+    const prDescription = sanitizePrText(context.description, redactor);
+    const buildCurrentRequest = (): AnalysisRequest =>
+      buildRequest(
+        config,
+        repoSlug,
+        context.prNumber,
+        context.headSha,
+        res.filteredDiff,
+        slice.items,
+        existingThreads,
+        prTitle,
+        prDescription,
+        limits,
+      );
 
-    const request = buildRequest(
-      config,
-      `${context.owner}/${context.repo}`,
-      context.prNumber,
-      context.headSha,
-      res.filteredDiff,
-      slice.items,
-      existingThreads,
-      sanitizePrText(context.title, redactor),
-      sanitizePrText(context.description, redactor),
-    );
-
-    const analysis: AnalysisResult = await apiClient.analyze(request);
+    let analysis: AnalysisResult;
+    try {
+      analysis = await createAnalysisClient(deps, redactor, config, limits).analyze(
+        buildCurrentRequest(),
+      );
+    } catch (error) {
+      if (!(error instanceof ActionError) || error.code !== ActionErrorCode.PAYLOAD_TOO_LARGE) {
+        throw error;
+      }
+      const refreshed = await discoverIngressLimits(deps, redactor, config);
+      limits = resolveIngressLimits(config, refreshed);
+      res = filterWithLimits(limits);
+      slice = await prepareRelatedContext(deps, redactor, matcher, config, limits, res);
+      analysis = await createAnalysisClient(deps, redactor, config, limits).analyze(
+        buildCurrentRequest(),
+      );
+    }
     if (analysis.status === 'FAILED' || analysis.status === 'LLM_OVERRIDE_REJECTED') {
       throw new ActionError(
         ActionErrorCode.VALIDATION,
@@ -478,6 +520,99 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
   }
 }
 
+/** Fetches runtime ingress limits; on any failure warns and returns `undefined` for configured defaults. */
+async function discoverIngressLimits(
+  deps: ActionDeps,
+  redactor: Redactor,
+  config: ActionConfig,
+): Promise<IngressLimits | undefined> {
+  const discovery = await fetchIngressLimits({
+    baseUrl: config.apiUrl,
+    apiKey: config.saasApiKey,
+    fetch: deps.fetch,
+  });
+  if (discovery.kind === 'ok') {
+    return discovery.limits;
+  }
+  deps.warning(
+    redactor.redact(
+      `Ingress limits discovery unavailable (${discovery.reason}); using configured limits.`,
+    ),
+  );
+  return undefined;
+}
+
+function createAnalysisClient(
+  deps: ActionDeps,
+  redactor: Redactor,
+  config: ActionConfig,
+  limits: EffectiveIngressLimits,
+): ApiClient {
+  return new ApiClient({
+    baseUrl: config.apiUrl,
+    apiKey: config.saasApiKey,
+    fetch: deps.fetch,
+    clock: deps.clock,
+    logger: loggerFrom(deps, redactor),
+    maxDiffChars: limits.maxDiffChars,
+    maxContextChars: limits.maxContextChars,
+  });
+}
+
+/**
+ * Slices related code context and then appends the root README (last) when enabled and budget
+ * allows. Any slicing failure still degrades to an empty code slice without failing the run.
+ */
+async function prepareRelatedContext(
+  deps: ActionDeps,
+  redactor: Redactor,
+  excludeMatcher: (path: string) => boolean,
+  config: ActionConfig,
+  limits: EffectiveIngressLimits,
+  res: {
+    readonly files: readonly DiffFile[];
+    readonly filteredDiff: string;
+    readonly truncatedFiles: readonly string[];
+    readonly excludedFiles: readonly string[];
+  },
+): Promise<SliceResult> {
+  const slice = await sliceContext(
+    deps,
+    redactor,
+    excludeMatcher,
+    limits,
+    res.files,
+    res.filteredDiff.length,
+  );
+  if (!config.includeReadme) {
+    return slice;
+  }
+  const readme = await collectReadmeContext({
+    includeReadme: config.includeReadme,
+    workspace: deps.workspaceReader,
+    excludeMatcher,
+    redactor,
+    maxContextItems: limits.maxContextItems,
+    maxContextChars: limits.maxContextChars,
+    ...(limits.maxTotalChars !== undefined ? { maxTotalChars: limits.maxTotalChars } : {}),
+    filteredDiffChars: res.filteredDiff.length,
+    existingItems: slice.items,
+    existingChars: slice.chars,
+    changedPaths: [
+      ...res.files.map((file) => file.path),
+      ...res.truncatedFiles,
+      ...res.excludedFiles,
+    ],
+  });
+  if (readme === null) {
+    return slice;
+  }
+  const items = [...slice.items, readme];
+  const chars = JSON.stringify(items).length;
+  deps.info(redactor.redact(`README context included (${readme.snippet.length} chars)`));
+  return { ...slice, items, chars };
+}
+
 /**
  * Builds `relatedContext[]` for the current diff. A slicing failure never changes the action
  * outcome: it degrades to an empty slice with a redacted diagnostic warning.
@@ -486,21 +621,23 @@ async function sliceContext(
   deps: ActionDeps,
   redactor: Redactor,
   excludeMatcher: (path: string) => boolean,
-  config: ActionConfig,
+  limits: EffectiveIngressLimits,
   files: readonly DiffFile[],
   filteredDiffChars: number,
 ): Promise<SliceResult> {
   const empty: SliceResult = { items: [], chars: 0, skippedSensitive: 0, budgetExhausted: false };
-  if (config.maxContextChars === 0 || config.maxContextItems === 0) {
+  if (limits.maxContextChars === 0 || limits.maxContextItems === 0) {
     return empty;
   }
   try {
     return await sliceRelatedContext({
       files,
       filteredDiffChars,
-      maxContextChars: config.maxContextChars,
-      maxContextItems: config.maxContextItems,
-      ...(config.maxTotalChars !== undefined ? { maxTotalChars: config.maxTotalChars } : {}),
+      maxContextChars: limits.maxContextChars,
+      maxContextItems: limits.maxContextItems,
+      ...(limits.maxTotalChars !== undefined
+        ? { maxTotalChars: limits.maxTotalChars }
+        : {}),
       workspace: deps.workspaceReader,
       excludeMatcher,
       redactor,
