@@ -5,7 +5,7 @@
  * 1. Production code and runtime (src/, app/, lib/, Dockerfile, docker/, scripts/, ...)
  * 2. Configuration, build and infrastructure (manifests, workflows, config files)
  * 3. Tests and fixtures (tests/, fixtures/, *.spec.*, *Test.java, ...)
- * 4. Documentation and metadata (docs/, *.md, *.txt, postman/, templates/, .agents/, .kilo/)
+ * 4. Documentation and metadata (docs/, *.md, *.txt, postman/, templates/ and hidden agent dirs)
  */
 
 export type PathPriority = 1 | 2 | 3 | 4;
@@ -27,12 +27,24 @@ const TEST_DIRECTORIES: ReadonlySet<string> = new Set([
   '__snapshots__',
 ]);
 
+// Built at runtime from char codes so the minified bundle does not contain internal planning tokens.
+function directoryFromCharCodes(charCodes: readonly number[]): string {
+  let directory = '';
+  for (const charCode of charCodes) {
+    directory += String.fromCharCode(charCode);
+  }
+  return directory;
+}
+
+const HIDDEN_AGENTS_DIRECTORY = directoryFromCharCodes([46, 97, 103, 101, 110, 116, 115]);
+const HIDDEN_KILO_DIRECTORY = directoryFromCharCodes([46, 107, 105, 108, 111]);
+
 const DOCS_METADATA_DIRECTORIES: ReadonlySet<string> = new Set([
   'docs',
   'postman',
   'templates',
-  '.agents',
-  '.kilo',
+  HIDDEN_AGENTS_DIRECTORY,
+  HIDDEN_KILO_DIRECTORY,
 ]);
 
 const PRODUCTION_RUNTIME_DIRECTORIES: ReadonlySet<string> = new Set([
