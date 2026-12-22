@@ -38,6 +38,7 @@ export interface RawInputs {
   readonly autoResolve?: string;
   readonly postCleanReview?: string;
   readonly language?: string;
+  readonly includeReadme?: string;
 }
 
 const DEFAULT_FAIL_ON: FailOn = 'high';
@@ -49,6 +50,7 @@ const MAX_CONTEXT_ITEMS = 30;
 const DEFAULT_MAX_INLINE_COMMENTS = 25;
 const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;
+const DEFAULT_INCLUDE_README = true;
 const DEFAULT_LANGUAGE = 'auto';
 const DEFAULT_GITLAB_URL = 'https://gitlab.com/api/v4';
 const DEFAULT_GITLAB_AUTH: GitLabAuthMode = 'private-token';
@@ -294,6 +296,11 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     DEFAULT_POST_CLEAN_REVIEW,
   );
   const language = parseLanguage(raw.language);
+  const includeReadme = parseBoolean(
+    raw.includeReadme,
+    'include-readme',
+    DEFAULT_INCLUDE_README,
+  );
 
   return {
     saasApiKey,
@@ -309,6 +316,7 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     maxInlineComments,
     autoResolve,
     postCleanReview,
+    includeReadme,
     language,
     ...(llmOverride !== undefined ? { llmOverride } : {}),
   };

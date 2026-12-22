@@ -86,6 +86,7 @@ so the merge request base commit is available.
 | `max-context-chars` | no | `60000` | Max characters of related code context sent to the API. |
 | `max-context-items` | no | `30` | Max related-context snippets sent to the API (`0` to `30`). |
 | `max-total-chars` | no | `''` | Optional combined cap for filtered diff plus related context. Defaults to `max-diff-chars` + `max-context-chars`. |
+| `include-readme` | no | `true` | Append the root `README.md` as the last related-context snippet when item and character budgets allow (`true` or `false`). |
 | `exclude-paths` | no | `''` | Comma-separated glob patterns excluded from analysis. |
 | `llm-base-url` | no | `''` | Optional BYOK base URL (all-or-none with the two below). |
 | `llm-api-key` | no | `''` | Optional BYOK API key. Never logged. |
@@ -99,6 +100,33 @@ so the merge request base commit is available.
 when the API runtime limits are raised as well; the API remains the source of truth and rejects
 larger payloads with `413`/`422`. The runner still rejects a combined diff + context budget above
 **2,000,000** characters.
+
+## Dynamic ingress limits
+
+Before collecting the diff and related context, the action calls
+`GET ${api-url}/v1/analysis/ingress-limits` with `Authorization: Bearer <saas-api-key>` and a
+short timeout. The returned values are **absolute ceilings** over the configured inputs:
+
+- `effectiveDiff = min(max-diff-chars, maxDiffChars)`
+- `effectiveContextChars = min(max-context-chars, maxRelatedContextChars)`
+- `effectiveContextItems = min(max-context-items, maxRelatedContextItems)`
+- the combined diff + context budget is also capped by `maxPayloadChars` minus a safe margin for
+  the JSON envelope (`pr_title`, `pr_description`, metadata and request structure).
+
+Server values can reduce the payload, never increase it beyond the configured inputs. Changes made
+in the backoffice take effect on the next run without a new release. If the endpoint is unavailable
+(`404` on an older API, `5xx`, network error or timeout), the action only logs an operational
+warning and continues with the configured defaults. If the analysis `POST` still returns
+`413 Payload Too Large`, the action re-queries the limits once, re-applies the cuts to the diff and
+context, and retries the `POST` one single time.
+
+When `include-readme` is `true` (default), the action appends the root `README.md` (matched
+case-insensitively) as the last related-context item if a slot and at least 500 characters of
+context budget remain. It is skipped when the path is excluded by `exclude-paths`,
+`.redalertignore` or the sensitive-file blocklist, or when it is already included as a changed or
+related file. Before sending, HTML comments and top badge/image lines are removed, excessive blank
+lines are normalized, and the text is truncated to at most 3,500 characters (or the remaining
+budget) on a clean line boundary.
 
 ## Outputs
 

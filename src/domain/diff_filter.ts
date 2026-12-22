@@ -3,6 +3,7 @@
  * Glob matching is injected by the caller as a `PathPredicate` (see `src/diff_glob.ts`).
  */
 import type { DiffFile, DiffFileTier, FilterOptions, FilterResult, Hunk } from './models';
+import { pathPriorityRank } from './path_priority';
 
 /** Injected predicate that reports whether a path matches `excludePaths` / `.redalertignore` globs. */
 export type GlobPredicate = (path: string) => boolean;
@@ -38,16 +39,6 @@ const CONFIG_EXTENSIONS = new Set([
 ]);
 const DOCS_EXTENSIONS = new Set(['.md', '.rst', '.txt', '.adoc']);
 const CONFIG_BASENAMES = new Set(['dockerfile', 'makefile', '.gitignore', '.npmrc', '.editorconfig']);
-
-/** Truncation priority: lower rank is kept first. */
-const TIER_RANK: Readonly<Record<DiffFileTier, number>> = {
-  source: 0,
-  config: 1,
-  test: 2,
-  docs: 3,
-  fixture: 4,
-  other: 5,
-};
 
 function stripCarriageReturn(line: string): string {
   return line.endsWith('\r') ? line.slice(0, -1) : line;
@@ -235,8 +226,9 @@ export function parseUnifiedDiff(raw: string): readonly DiffFile[] {
 /**
  * Applies deterministic exclusions and the priority-based budget to already parsed files.
  * Order: binary -> sensitive blocklist (unconditional) -> lockfiles/generated -> user globs.
- * Budget: files are admitted by tier (`source > config > test > docs > fixture > other`) while
- * their whole raw text fits in `maxDiffChars`; an oversized file is dropped entirely, never cut.
+ * Budget: files are ordered by deterministic path priority (production > config > tests/fixtures >
+ * docs/metadata), preserving their relative order within each band, and admitted while their whole
+ * raw text fits in `maxDiffChars`; an oversized file is dropped entirely, never cut.
  */
 export function filterDiff(
   files: readonly DiffFile[],
@@ -261,7 +253,10 @@ export function filterDiff(
 
   const byPriority = candidates
     .map((file, index) => ({ file, index }))
-    .sort((a, b) => TIER_RANK[a.file.tier] - TIER_RANK[b.file.tier] || a.index - b.index);
+    .sort(
+      (a, b) =>
+        pathPriorityRank(a.file.path) - pathPriorityRank(b.file.path) || a.index - b.index,
+    );
 
   const admitted = new Set<number>();
   const truncatedFiles: string[] = [];
@@ -275,7 +270,9 @@ export function filterDiff(
     }
   }
 
-  const keptFiles = candidates.filter((_, index) => admitted.has(index));
+  const keptFiles = byPriority
+    .filter(({ index }) => admitted.has(index))
+    .map(({ file }) => file);
   const filteredDiff = keptFiles.map((file) => file.rawText).join('');
 
   return {

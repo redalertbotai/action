@@ -4,6 +4,7 @@
  * no `picomatch`: the exclusion matcher and redactor are injected by the caller.
  */
 import { isSensitivePath } from '../domain/diff_filter';
+import { pathPriorityRank } from '../domain/path_priority';
 import type { ContextRelation, DiffFile, RelatedContextItem } from '../domain/models';
 import type { Redactor } from '../reporting/redact';
 import { extractSymbols } from './symbol_extractor';
@@ -17,10 +18,7 @@ const CALLER_RADIUS_LINES = 10;
 const MAX_CALLERS_PER_SYMBOL = 2;
 
 /** Sort rank of each relation: definitions are packed before callers. */
-const RELATION_ORDER: Readonly<Record<ContextRelation, number>> = { definition: 0, caller: 1 };
-
-/** Test sources are packed after production sources. */
-const TEST_PATH_PATTERN = /(^|\/)tests\/|\.test\.|_test\./;
+const RELATION_ORDER: Readonly<Record<ContextRelation, number>> = { definition: 0, caller: 1, readme: 2 };
 
 /** Options for one slicing run. */
 export interface SliceOptions {
@@ -278,7 +276,7 @@ function offerCaller(
 
 function compareCallers(a: RelatedContextItem, b: RelatedContextItem): number {
   return (
-    Number(isTestPath(a.file)) - Number(isTestPath(b.file))
+    pathPriorityRank(a.file) - pathPriorityRank(b.file)
     || compareStrings(a.file, b.file)
     || a.startLine - b.startLine
   );
@@ -289,19 +287,15 @@ function sliceLines(lines: readonly string[], start: number, end: number): strin
   return lines.slice(start - 1, end).join('\n');
 }
 
-function isTestPath(path: string): boolean {
-  return TEST_PATH_PATTERN.test(path);
-}
-
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Total order: definitions before callers, source before tests, then file, line and symbol. */
+/** Total order: path priority, definitions before callers, then file, line and symbol. */
 function compareCandidates(a: RelatedContextItem, b: RelatedContextItem): number {
   return (
-    RELATION_ORDER[a.relation] - RELATION_ORDER[b.relation]
-    || Number(isTestPath(a.file)) - Number(isTestPath(b.file))
+    pathPriorityRank(a.file) - pathPriorityRank(b.file)
+    || RELATION_ORDER[a.relation] - RELATION_ORDER[b.relation]
     || compareStrings(a.file, b.file)
     || a.startLine - b.startLine
     || compareStrings(a.symbol, b.symbol)

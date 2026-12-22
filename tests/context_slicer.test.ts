@@ -243,6 +243,22 @@ describe('sliceRelatedContext: callers', () => {
     expect(callerFiles).toEqual(['src/a.ts', 'src/b.ts']);
   });
 
+  it('selects production definitions before test/fixture definitions even when tests sort earlier', async () => {
+    const result = await sliceRelatedContext(
+      baseOptions({
+        maxContextItems: 1,
+        workspace: new InMemoryWorkspaceReader({
+          'aaa/math.test.ts': MATH_TS,
+          'aaa/fixtures/math.ts': MATH_TS,
+          'zzz/math.ts': MATH_TS,
+        }),
+      }),
+    );
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.file).toBe('zzz/math.ts');
+  });
+
   it('packs source callers before test callers', async () => {
     const callerSource = ['export function run(items: number[]) {', '  return computeTotal(items);', '}'].join('\n');
 

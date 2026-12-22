@@ -27,6 +27,8 @@ export interface WorkspaceReader {
   readFile(relativePath: string): Promise<string | null>;
   /** Lists eligible source paths (sorted, capped at `MAX_SOURCE_FILES`, sensitive/generated paths excluded). */
   listSourceFiles(): Promise<readonly string[]>;
+  /** Lists root-level file names (sorted). Optional for backward compatibility with custom readers. */
+  listRootFiles?(): Promise<readonly string[]>;
 }
 
 /** Returns `true` when a relative path has an eligible source extension and is neither sensitive nor generated. */
@@ -104,6 +106,18 @@ export class FsWorkspaceReader implements WorkspaceReader {
     return sortAndCap(collected);
   }
 
+  async listRootFiles(): Promise<readonly string[]> {
+    try {
+      const entries = await readdir(this.root, { withFileTypes: true });
+      return entries
+        .filter((entry) => entry.isFile() && !entry.isSymbolicLink())
+        .map((entry) => entry.name)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    } catch {
+      return [];
+    }
+  }
+
   private async walk(relativeDir: string, collected: string[]): Promise<void> {
     const absoluteDir = relativeDir === '' ? this.root : join(this.root, relativeDir);
     let entries;
@@ -162,5 +176,12 @@ export class InMemoryWorkspaceReader implements WorkspaceReader {
   listSourceFiles(): Promise<readonly string[]> {
     const eligible = [...this.files.keys()].filter((path) => isEligibleSourcePath(path));
     return Promise.resolve(sortAndCap(eligible));
+  }
+
+  listRootFiles(): Promise<readonly string[]> {
+    const rootFiles = [...this.files.keys()]
+      .filter((path) => !path.includes('/'))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return Promise.resolve(rootFiles);
   }
 }

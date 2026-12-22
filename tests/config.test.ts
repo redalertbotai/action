@@ -51,6 +51,7 @@ describe('parseConfig defaults', () => {
       maxInlineComments: 25,
       autoResolve: true,
       postCleanReview: false,
+      includeReadme: true,
       language: 'auto',
     });
     expect(config).not.toHaveProperty('llmOverride');
@@ -423,6 +424,23 @@ describe('auto-resolve and post-clean-review', () => {
     const error = errorOf(() => parseConfig({ ...BASE, postCleanReview: value }));
     expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
     expect(error.message).toContain('post-clean-review');
+    expectNoLeak(error, [value]);
+  });
+});
+
+describe('include-readme', () => {
+  it('defaults to true and accepts true/false case-insensitively', () => {
+    expect(parseConfig(BASE).includeReadme).toBe(true);
+    expect(parseConfig({ ...BASE, includeReadme: ' ' }).includeReadme).toBe(true);
+    expect(parseConfig({ ...BASE, includeReadme: 'TRUE' }).includeReadme).toBe(true);
+    expect(parseConfig({ ...BASE, includeReadme: ' false ' }).includeReadme).toBe(false);
+  });
+
+  it('rejects non-boolean include-readme with INVALID_INPUT naming the input', () => {
+    const value = 'maybe-zz';
+    const error = errorOf(() => parseConfig({ ...BASE, includeReadme: value }));
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('include-readme');
     expectNoLeak(error, [value]);
   });
 });
