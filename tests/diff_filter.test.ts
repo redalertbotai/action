@@ -202,6 +202,56 @@ describe('filterDiff budget and truncation', () => {
     expect(result.truncatedFiles).toEqual(['docs/a.md']);
   });
 
+  it('admits production before config, tests and docs and keeps priority order in output', () => {
+    const blocks = [
+      ['docs/a.md', '-old', '+new doc'],
+      ['tests/a.test.ts', '-old', '+new test'],
+      ['package.json', '-old', '+new config'],
+      ['src/app.ts', '-old', '+new code'],
+    ] as const;
+    const raw = blocks
+      .map(([path, oldLine, newLine]) =>
+        [
+          `diff --git a/${path} b/${path}`,
+          `--- a/${path}`,
+          `+++ b/${path}`,
+          '@@ -1 +1 @@',
+          oldLine,
+          newLine,
+        ].join('\n'),
+      )
+      .join('\n');
+    const parsed = parseUnifiedDiff(raw);
+    const source = parsed.find((file) => file.path === 'src/app.ts');
+    const config = parsed.find((file) => file.path === 'package.json');
+    const budget = (source?.rawText.length ?? 0) + (config?.rawText.length ?? 0);
+
+    const result = collectAndFilter(raw, options({ maxDiffChars: budget }), NO_GLOB);
+
+    expect(result.files.map((file) => file.path)).toEqual(['src/app.ts', 'package.json']);
+    expect(result.truncatedFiles).toEqual(['tests/a.test.ts', 'docs/a.md']);
+    expect(result.filteredDiff.startsWith(source?.rawText ?? '')).toBe(true);
+  });
+
+  it('preserves the relative order of files in the same priority band', () => {
+    const raw = ['src/zeta.ts', 'src/alpha.ts']
+      .map((path) =>
+        [
+          `diff --git a/${path} b/${path}`,
+          `--- a/${path}`,
+          `+++ b/${path}`,
+          '@@ -1 +1 @@',
+          '-old',
+          '+new',
+        ].join('\n'),
+      )
+      .join('\n');
+
+    const result = collectAndFilter(raw, options(), NO_GLOB);
+
+    expect(result.files.map((file) => file.path)).toEqual(['src/zeta.ts', 'src/alpha.ts']);
+  });
+
   it('drops a file that does not fit entirely and keeps smaller admitted files intact', () => {
     const files = parseUnifiedDiff(loadFixture('multi_file.diff'));
     const newModule = files.find((f) => f.path === 'src/new_module.ts');
