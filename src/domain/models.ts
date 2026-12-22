@@ -191,6 +191,8 @@ export interface ActionConfig {
   readonly apiUrl: string;
   readonly maxDiffChars: number;
   readonly maxContextChars: number;
+  /** Maximum number of related-context snippets sent to the API. Mirrors the API hard cap. */
+  readonly maxContextItems: number;
   /** Optional combined cap; when absent only `maxContextChars` bounds the context slice. */
   readonly maxTotalChars?: number;
   readonly excludePaths: readonly string[];
