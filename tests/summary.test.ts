@@ -19,6 +19,7 @@ const BASE: SummaryInput = {
 describe('renderSummary', () => {
   it('includes the analysis id, counts, highest severity and review decision', () => {
     const md = renderSummary(BASE);
+    expect(md.startsWith('<!-- red-alert-bot-summary -->')).toBe(true);
     expect(md).toContain('## Red Alert Bot review');
     expect(md).toContain('`11111111-2222-3333-4444-555555555555`');
     expect(md).toContain('- Findings: 3');

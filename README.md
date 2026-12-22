@@ -8,7 +8,9 @@ collects the diff and a slice of related code context, submits an asynchronous a
 [Red Alert Bot](https://api.redalertbot.ai), and publishes idempotent inline findings.
 
 - **Stateless client:** no persistence; the action runs entirely inside your CI/CD runner.
-- **Idempotent reviews:** findings are fingerprinted, so re-runs do not duplicate comments.
+- **Idempotent reviews:** findings are fingerprinted, so re-runs do not duplicate comments. On
+  GitHub, the summary and metrics live in the bot review body, which is updated in place on
+  re-runs instead of creating a second issue comment.
 - **Least privilege:** designed for the `pull_request` event with minimal token scopes.
 - **Bring your own LLM (BYOK):** optionally route analysis to your own model endpoint.
 
@@ -59,6 +61,7 @@ Define these CI/CD variables in your project (mark them **Masked**):
 | `REDALERT_API_KEY` | yes | `saas-api-key` | Red Alert Bot SaaS API key. |
 | `GITLAB_TOKEN` | no | `gitlab-token` | Project or Group Access Token. Falls back to `CI_JOB_TOKEN` when unset. |
 | `REDALERT_FAIL_ON` | no | `fail-on` | Defaults to `high`. |
+| `REDALERT_LANGUAGE` | no | `language` | Defaults to `auto`; accepts BCP-47 tags such as `pt-BR`. |
 | `REDALERT_LLM_BASE_URL` / `REDALERT_LLM_API_KEY` / `REDALERT_LLM_MODEL` | no | BYOK | All three are required together. |
 
 The template references tokens only inside its `variables:` block, so they are not echoed in
@@ -72,6 +75,7 @@ so the merge request base commit is available.
 | --- | --- | --- | --- |
 | `saas-api-key` | yes | — | Red Alert Bot SaaS API key. Stored as a secret; never logged. |
 | `provider` | no | `''` | Git provider: `auto`, `github` or `gitlab`. Empty or `auto` detects the runner (`GITLAB_CI=true` selects `gitlab`). |
+| `language` | no | `auto` | Analysis language: `auto` or a BCP-47 tag such as `pt-BR`, `en` or `es` (max 16 chars). |
 | `github-token` | when provider is `github` | — | Token used to read PR context and publish reviews. Use `${{ secrets.GITHUB_TOKEN }}`. |
 | `gitlab-token` | when provider is `gitlab` | — | GitLab token (Project or Group Access Token, or `CI_JOB_TOKEN` with `job-token`). Never logged. |
 | `gitlab-url` | no | `''` | GitLab API v4 base URL. HTTPS required unless `localhost`/`127.0.0.1`. Empty uses `CI_API_V4_URL`, then `https://gitlab.com/api/v4`. |
@@ -87,7 +91,7 @@ so the merge request base commit is available.
 | `llm-model` | no | `''` | Optional BYOK model identifier. |
 | `max-inline-comments` | no | `25` | Maximum inline review comments published per run (positive integer). |
 | `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`). |
-| `post-clean-review` | no | `false` | Post a clean review when the analysis reports no findings (`true` or `false`). |
+| `post-clean-review` | no | `false` | Post a single clean review when the analysis reports no findings (`true` or `false`). |
 
 `max-diff-chars` + `max-context-chars` must not exceed **2,000,000** characters combined (runner
 memory sanity guard). The action validates payloads against the configured budget; the API

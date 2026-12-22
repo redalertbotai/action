@@ -111,6 +111,7 @@ describe('AnalysisRequest', () => {
     prNumber: 1,
     commitSha: 'a'.repeat(40),
     filteredDiff: '',
+    language: 'auto',
   };
 
   it('compiles with empty arrays', () => {

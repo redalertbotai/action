@@ -5,7 +5,12 @@ import { detectProvider, resolveContext } from '../src/source/ci_context';
 
 const GITHUB_PAYLOAD = {
   number: 42,
-  pull_request: { base: { sha: 'a'.repeat(40) }, head: { sha: 'b'.repeat(40) } },
+  pull_request: {
+    base: { sha: 'a'.repeat(40) },
+    head: { sha: 'b'.repeat(40) },
+    title: 'Add safe endpoint',
+    body: 'Adds a new endpoint and its tests.',
+  },
 };
 
 const GITLAB_ENV: ActionEnv = {
@@ -14,6 +19,8 @@ const GITLAB_ENV: ActionEnv = {
   CI_MERGE_REQUEST_IID: '7',
   CI_MERGE_REQUEST_DIFF_BASE_SHA: 'c'.repeat(40),
   CI_COMMIT_SHA: 'd'.repeat(40),
+  CI_MERGE_REQUEST_TITLE: 'Add safe endpoint',
+  CI_MERGE_REQUEST_DESCRIPTION: 'Adds a new endpoint and its tests.',
 };
 
 function expectActionError(fn: () => unknown, code: ActionErrorCode): ActionError {
@@ -61,6 +68,8 @@ describe('resolveContext (github)', () => {
       baseSha: 'a'.repeat(40),
       headSha: 'b'.repeat(40),
       pr: { owner: 'acme', repo: 'web', number: 42 },
+      title: 'Add safe endpoint',
+      description: 'Adds a new endpoint and its tests.',
     });
   });
 
@@ -107,6 +116,8 @@ describe('resolveContext (gitlab)', () => {
       baseSha: 'c'.repeat(40),
       headSha: 'd'.repeat(40),
       pr: { owner: 'acme/platform', repo: 'api', number: 7 },
+      title: 'Add safe endpoint',
+      description: 'Adds a new endpoint and its tests.',
     });
   });
 

@@ -44,6 +44,8 @@ export interface ActionEnv {
   readonly CI_PROJECT_PATH?: string | undefined;
   readonly CI_MERGE_REQUEST_IID?: string | undefined;
   readonly CI_MERGE_REQUEST_DIFF_BASE_SHA?: string | undefined;
+  readonly CI_MERGE_REQUEST_TITLE?: string | undefined;
+  readonly CI_MERGE_REQUEST_DESCRIPTION?: string | undefined;
   readonly CI_COMMIT_SHA?: string | undefined;
   readonly CI_API_V4_URL?: string | undefined;
   readonly GITLAB_TOKEN?: string | undefined;
@@ -95,6 +97,7 @@ const MAX_EXISTING_THREADS = 200;
 const MAX_THREAD_FILE_PATH_CHARS = 512;
 const MAX_THREAD_RULE_ID_CHARS = 64;
 const MAX_DEVELOPER_REPLY_CHARS = 4_000;
+const MAX_PR_TEXT_CHARS = 4_000;
 const UNKNOWN_THREAD_METADATA = 'UNKNOWN';
 
 /** Parses `.redalertignore` content: trims, drops blanks and `#` comments. */
@@ -147,6 +150,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const maxInlineComments = opt('max-inline-comments');
   const autoResolve = opt('auto-resolve');
   const postCleanReview = opt('post-clean-review');
+  const language = opt('language');
   const provider = opt('provider');
   const gitlabToken = opt('gitlab-token');
   const gitlabUrl = opt('gitlab-url');
@@ -170,6 +174,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
     ...(maxInlineComments !== undefined ? { maxInlineComments } : {}),
     ...(autoResolve !== undefined ? { autoResolve } : {}),
     ...(postCleanReview !== undefined ? { postCleanReview } : {}),
+    ...(language !== undefined ? { language } : {}),
   };
 }
 
@@ -181,6 +186,8 @@ function buildRequest(
   filteredDiff: string,
   relatedContext: readonly RelatedContextItem[],
   existingThreads: readonly ExistingThread[],
+  prTitle: string | undefined,
+  prDescription: string | undefined,
 ): AnalysisRequest {
   return {
     provider: config.provider === 'github' ? 'GITHUB' : 'GITLAB',
@@ -190,6 +197,9 @@ function buildRequest(
     filteredDiff,
     relatedContext: toAnalysisRelatedContext(relatedContext),
     existingThreads: toAnalysisThreads(existingThreads),
+    language: config.language,
+    ...(prTitle !== undefined ? { pr_title: prTitle } : {}),
+    ...(prDescription !== undefined ? { pr_description: prDescription } : {}),
     ...(config.llmOverride !== undefined ? { llmOverride: config.llmOverride } : {}),
   };
 }
@@ -258,6 +268,18 @@ function threadMetadata(value: string | undefined, maxChars: number): string | u
     return undefined;
   }
   return trimmed.slice(0, maxChars);
+}
+
+/** Redacts and bounds PR/MR title and description before they leave the runner. */
+function sanitizePrText(value: string | undefined, redactor: Redactor): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const redacted = redactor.redact(value).trim();
+  if (redacted.length === 0) {
+    return undefined;
+  }
+  return redacted.slice(0, MAX_PR_TEXT_CHARS);
 }
 
 function applyOutputs(
@@ -379,6 +401,8 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       res.filteredDiff,
       slice.items,
       existingThreads,
+      sanitizePrText(context.title, redactor),
+      sanitizePrText(context.description, redactor),
     );
 
     const analysis: AnalysisResult = await apiClient.analyze(request);
@@ -435,7 +459,9 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       },
     });
     await deps.writeSummary(summaryMarkdown);
-    await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
+    if (outcome.posted || adapter.summaryInReview !== true) {
+      await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
+    }
 
     if (fails) {
       deps.setFailed(
@@ -540,7 +566,10 @@ async function publishToProvider(
   let degraded = false;
   if (shouldPublish) {
     try {
-      const outcome = await provider.publishReview(prRef, plan);
+      const outcome = await provider.publishReview(prRef, plan, {
+        cleanReview: postCleanReview && !plan.hasChanges,
+        commitId: headSha,
+      });
       posted = outcome.posted;
       degraded = outcome.degraded;
       if (outcome.degraded) {

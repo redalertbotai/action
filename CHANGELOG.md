@@ -5,10 +5,20 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Optional `language` input (`auto` or BCP-47, max 16 chars, aligned with the API), plus PR/MR title and description
+  propagation in the analysis payload (`pr_title` and `pr_description`, redacted and capped at
+  4000 characters).
+
 ### Fixed
 
-- Align `POST /v1/analyses/pr` with the API contract: uppercase `provider`, `commitSha` instead
-  of `headSha`/`baseSha`, `relatedContext[].filePath/content`, and
+- GitHub publication now renders the full summary and metrics inside the main review body and
+  updates the previous bot review in place instead of posting a separate issue comment.
+- `post-clean-review: true` now publishes the single clean review it promises; when disabled,
+  a clean run creates no review or summary comment on GitHub.
+- Align `POST /v1/analyses/pr` with the API contract: uppercase `provider`, `commitSha` instead of
+  `headSha`/`baseSha`, `relatedContext[].filePath/content`, and
   `existingThreads[].filePath/ruleId/status`.
 - Persist the finding `ruleId` in the hidden marker and carry it into `existingThreads[]`; legacy
   comments without it send `UNKNOWN`, which satisfies the API contract and does not affect

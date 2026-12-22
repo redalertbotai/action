@@ -18,6 +18,8 @@ type AnyMock = Mock<(...args: unknown[]) => Promise<unknown>>;
 interface ClientMocks {
   readonly client: GitHubClient;
   readonly createReview: AnyMock;
+  readonly updateReview: AnyMock;
+  readonly createReviewComment: AnyMock;
   readonly createReply: AnyMock;
   readonly createComment: AnyMock;
   readonly updateComment: AnyMock;
@@ -27,6 +29,8 @@ interface ClientMocks {
 
 function makeClient(): ClientMocks {
   const createReview = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const updateReview = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const createReviewComment = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
   const createReply = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
   const createComment = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
   const updateComment = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
@@ -34,13 +38,13 @@ function makeClient(): ClientMocks {
   const paginate = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue([]);
   const client: GitHubClient = {
     rest: {
-      pulls: { createReview, createReplyForReviewComment: createReply },
+      pulls: { createReview, updateReview, createReviewComment, createReplyForReviewComment: createReply },
       issues: { createComment, updateComment },
     },
     graphql: graphql as unknown as GitHubClient['graphql'],
     paginate: paginate as unknown as GitHubClient['paginate'],
   };
-  return { client, createReview, createReply, createComment, updateComment, graphql, paginate };
+  return { client, createReview, updateReview, createReviewComment, createReply, createComment, updateComment, graphql, paginate };
 }
 
 /** Captures the spies and the logger, so assertions never read a method off the interface object. */
@@ -328,6 +332,94 @@ describe('GitHubProviderAdapter.publishReview', () => {
     expect(typeof (firstCall as { body?: unknown } | undefined)?.body).toBe('string');
   });
 
+  it('updates the previous bot review instead of creating a duplicate', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([
+      { id: 10, body: 'human review', state: 'COMMENTED' },
+      { id: 99, body: SUMMARY_BODY, state: 'CHANGES_REQUESTED' },
+    ]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.publishReview(
+      PR,
+      emptyPlan({ decision: 'REQUEST_CHANGES', hasChanges: true }),
+    );
+
+    expect(outcome).toEqual({ posted: true, degraded: false });
+    expect(m.updateReview).toHaveBeenCalledWith({
+      owner: 'acme',
+      repo: 'app',
+      pull_number: 7,
+      review_id: 99,
+      body: expect.stringContaining('<!-- red-alert-bot-summary -->') as unknown,
+    });
+    expect(m.createReview).not.toHaveBeenCalled();
+  });
+
+  it('updates the review and posts new inline comments without creating a second review', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([
+      { id: 77, body: SUMMARY_BODY, state: 'CHANGES_REQUESTED' },
+    ]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.publishReview(PR, SAMPLE_PLAN, { commitId: 'f'.repeat(40) });
+
+    expect(outcome).toEqual({ posted: true, degraded: false });
+    expect(m.updateReview).toHaveBeenCalledWith(
+      expect.objectContaining({ review_id: 77 }),
+    );
+    expect(m.createReviewComment).toHaveBeenCalledWith({
+      owner: 'acme',
+      repo: 'app',
+      pull_number: 7,
+      commit_id: 'f'.repeat(40),
+      path: 'src/a.ts',
+      line: 10,
+      side: 'RIGHT',
+      body: BOT_BODY,
+    });
+    expect(m.createReview).not.toHaveBeenCalled();
+  });
+
+  it('updates a legacy bot review identified by its header', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([
+      { id: 88, body: '### Red Alert Bot review\n\nold body', state: 'COMMENTED' },
+    ]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await adapter.publishReview(PR, emptyPlan({ decision: 'COMMENT', hasChanges: true }));
+
+    expect(m.updateReview).toHaveBeenCalledWith(
+      expect.objectContaining({ review_id: 88 }),
+    );
+    expect(m.createReview).not.toHaveBeenCalled();
+  });
+
+  it('creates a single clean review when post-clean-review is enabled', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const clean = emptyPlan({ decision: 'APPROVE', hasChanges: false });
+
+    const outcome = await adapter.publishReview(PR, clean, { cleanReview: true });
+
+    expect(outcome).toEqual({ posted: true, degraded: false });
+    expect(m.createReview).toHaveBeenCalledTimes(1);
+    expect(m.createReview.mock.calls[0]?.[0]).toMatchObject({ event: 'APPROVE' });
+  });
+
+  it('does not create a clean review when post-clean-review is disabled', async () => {
+    const m = makeClient();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.publishReview(PR, emptyPlan({ hasChanges: false }));
+
+    expect(outcome).toEqual({ posted: false, degraded: false });
+    expect(m.createReview).not.toHaveBeenCalled();
+  });
+
   it('does nothing when the plan has no changes', async () => {
     const m = makeClient();
     const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
@@ -463,36 +555,42 @@ describe('GitHubProviderAdapter.resolveThread', () => {
 });
 
 describe('GitHubProviderAdapter.upsertSummary', () => {
-  it('updates the existing summary comment instead of creating a second one', async () => {
+  it('updates the consolidated review body instead of creating an issue comment', async () => {
     const m = makeClient();
     m.paginate.mockResolvedValueOnce([
       { id: 1, body: 'unrelated comment' },
-      { id: 55, body: SUMMARY_BODY },
+      { id: 55, body: SUMMARY_BODY, state: 'CHANGES_REQUESTED' },
     ]);
     const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
 
     await adapter.upsertSummary(PR, 'new summary');
 
-    expect(m.updateComment).toHaveBeenCalledWith({ owner: 'acme', repo: 'app', comment_id: 55, body: 'new summary' });
+    expect(m.updateReview).toHaveBeenCalledWith({
+      owner: 'acme',
+      repo: 'app',
+      pull_number: 7,
+      review_id: 55,
+      body: 'new summary',
+    });
     expect(m.createComment).not.toHaveBeenCalled();
+    expect(m.updateComment).not.toHaveBeenCalled();
   });
 
-  it('creates a summary comment when none exists', async () => {
+  it('does not create an issue comment when no bot review exists', async () => {
     const m = makeClient();
     m.paginate.mockResolvedValueOnce([{ id: 1, body: 'unrelated comment' }]);
     const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
 
     await adapter.upsertSummary(PR, 'new summary');
 
-    expect(m.createComment).toHaveBeenCalledTimes(1);
-    expect(m.createComment).toHaveBeenCalledWith({ owner: 'acme', repo: 'app', issue_number: 7, body: 'new summary' });
+    expect(m.createComment).not.toHaveBeenCalled();
     expect(m.updateComment).not.toHaveBeenCalled();
+    expect(m.updateReview).not.toHaveBeenCalled();
   });
 
   it('degrades on 403 without throwing and marks the adapter read-only', async () => {
     const m = makeClient();
-    m.paginate.mockResolvedValueOnce([]);
-    m.createComment.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    m.paginate.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
     const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
 
     await expect(adapter.upsertSummary(PR, 'body')).resolves.toBeUndefined();

@@ -12,6 +12,10 @@ export interface ResolvedContext {
   readonly baseSha: string;
   readonly headSha: string;
   readonly pr: PrRef;
+  /** Pull/merge request title, when available. Never logged. */
+  readonly title?: string;
+  /** Pull/merge request description, when available. Never logged. */
+  readonly description?: string;
 }
 
 /** Minimal GitHub event shape read from the already-parsed payload. */
@@ -73,6 +77,8 @@ function resolveGitHub(env: ActionEnv, payload: unknown): ResolvedContext {
   }
   const shaEnv: ShaEnv = { GITHUB_BASE_REF: env.GITHUB_BASE_REF, GITHUB_SHA: env.GITHUB_SHA };
   const shas = resolveShas(event, shaEnv);
+  const title = normalizeText(event.pull_request?.title);
+  const description = normalizeText(event.pull_request?.body);
   return {
     owner,
     repo,
@@ -80,7 +86,18 @@ function resolveGitHub(env: ActionEnv, payload: unknown): ResolvedContext {
     baseSha: shas.baseSha,
     headSha: shas.headSha,
     pr: { owner, repo, number: prNumber },
+    ...(title !== undefined ? { title } : {}),
+    ...(description !== undefined ? { description } : {}),
   };
+}
+
+/** Returns a trimmed, non-empty text value, or `undefined`. */
+function normalizeText(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function resolveGitLab(env: ActionEnv): ResolvedContext {
@@ -101,6 +118,8 @@ function resolveGitLab(env: ActionEnv): ResolvedContext {
       'Unable to resolve base/head commit SHAs from the GitLab CI environment.',
     );
   }
+  const title = normalizeText(env.CI_MERGE_REQUEST_TITLE);
+  const description = normalizeText(env.CI_MERGE_REQUEST_DESCRIPTION);
   return {
     owner,
     repo,
@@ -108,6 +127,8 @@ function resolveGitLab(env: ActionEnv): ResolvedContext {
     baseSha,
     headSha,
     pr: { owner, repo, number: prNumber },
+    ...(title !== undefined ? { title } : {}),
+    ...(description !== undefined ? { description } : {}),
   };
 }
 

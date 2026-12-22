@@ -197,6 +197,8 @@ export interface ActionConfig {
   readonly maxInlineComments: number;
   readonly autoResolve: boolean;
   readonly postCleanReview: boolean;
+  /** Analysis language: `auto` or a BCP-47 tag such as `pt-BR`, `en` or `es`. */
+  readonly language: string;
   readonly llmOverride?: LlmOverride;
 }
 
@@ -251,6 +253,12 @@ export interface AnalysisRequest {
   readonly filteredDiff: string;
   readonly relatedContext: readonly AnalysisRelatedContextItem[];
   readonly existingThreads: readonly AnalysisExistingThread[];
+  /** Requested analysis language (`auto` or BCP-47). */
+  readonly language: string;
+  /** PR/MR title, redacted and truncated by the caller. */
+  readonly pr_title?: string;
+  /** PR/MR description, redacted and truncated by the caller. */
+  readonly pr_description?: string;
   readonly llmOverride?: LlmOverride;
 }
 

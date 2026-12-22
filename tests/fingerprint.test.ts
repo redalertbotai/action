@@ -152,6 +152,11 @@ describe('isSummaryComment', () => {
     expect(isSummaryComment('<!--rca-summary-->')).toBe(true);
   });
 
+  it('detects the consolidated review marker', () => {
+    expect(isSummaryComment('<!-- red-alert-bot-summary -->\n## Red Alert')).toBe(true);
+    expect(isSummaryComment('<!--red-alert-bot-summary-->')).toBe(true);
+  });
+
   it('rejects bodies without the summary anchor', () => {
     expect(isSummaryComment('<!-- rca-finding: fp -->')).toBe(false);
     expect(isSummaryComment(undefined)).toBe(false);
