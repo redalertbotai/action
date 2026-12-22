@@ -30,6 +30,8 @@ export interface SliceOptions {
   readonly filteredDiffChars: number;
   /** Context budget in characters (`max-context-chars`). */
   readonly maxContextChars: number;
+  /** Maximum number of snippets kept. Mirrors the API hard cap (`max-context-items`). */
+  readonly maxContextItems: number;
   /** Optional combined cap (`max-total-chars`); when absent only `maxContextChars` applies. */
   readonly maxTotalChars?: number;
   /** Read-only workspace access. The only I/O channel of the slicer. */
@@ -52,7 +54,10 @@ export interface SliceResult {
   readonly chars: number;
   /** Files skipped by the sensitive-file blocklist during the scan. */
   readonly skippedSensitive: number;
-  /** `true` when a candidate was rejected because it would exceed the effective budget. */
+  /**
+   * `true` when a candidate was rejected because it would exceed the character budget or the
+   * item cap.
+   */
   readonly budgetExhausted: boolean;
 }
 
@@ -69,6 +74,10 @@ interface GatheredCandidates {
  */
 export async function sliceRelatedContext(options: SliceOptions): Promise<SliceResult> {
   const effectiveBudget = computeEffectiveBudget(options);
+  if (options.maxContextItems <= 0) {
+    // Explicit opt-out: do not touch the workspace and do not report exhaustion.
+    return finish(options, [], 0, false, false);
+  }
   if (effectiveBudget <= 0) {
     // Budget closed: no workspace access at all.
     return finish(options, [], 0, false, options.maxContextChars > 0);
@@ -95,7 +104,12 @@ export async function sliceRelatedContext(options: SliceOptions): Promise<SliceR
     ),
   ).sort(compareCandidates);
 
-  const { accepted, budgetExhausted } = packWithinBudget(candidates, effectiveBudget, options.redactor);
+  const { accepted, budgetExhausted } = packWithinBudget(
+    candidates,
+    effectiveBudget,
+    options.maxContextItems,
+    options.redactor,
+  );
   return finish(options, accepted, gathered.skippedSensitive, budgetExhausted, false);
 }
 
@@ -339,10 +353,14 @@ function dedupeCandidates(candidates: readonly RelatedContextItem[]): RelatedCon
 function packWithinBudget(
   candidates: readonly RelatedContextItem[],
   effectiveBudget: number,
+  maxItems: number,
   redactor: Redactor,
 ): { accepted: RelatedContextItem[]; budgetExhausted: boolean } {
   const accepted: RelatedContextItem[] = [];
   for (const candidate of candidates) {
+    if (accepted.length >= maxItems) {
+      return { accepted, budgetExhausted: true };
+    }
     const redacted: RelatedContextItem = {
       file: candidate.file,
       startLine: candidate.startLine,

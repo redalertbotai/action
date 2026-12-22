@@ -142,6 +142,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const apiUrl = opt('api-url');
   const maxDiffChars = opt('max-diff-chars');
   const maxContextChars = opt('max-context-chars');
+  const maxContextItems = opt('max-context-items');
   const maxTotalChars = opt('max-total-chars');
   const excludePaths = opt('exclude-paths');
   const llmBaseUrl = opt('llm-base-url');
@@ -166,6 +167,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
     ...(apiUrl !== undefined ? { apiUrl } : {}),
     ...(maxDiffChars !== undefined ? { maxDiffChars } : {}),
     ...(maxContextChars !== undefined ? { maxContextChars } : {}),
+    ...(maxContextItems !== undefined ? { maxContextItems } : {}),
     ...(maxTotalChars !== undefined ? { maxTotalChars } : {}),
     ...(excludePaths !== undefined ? { excludePaths } : {}),
     ...(llmBaseUrl !== undefined ? { llmBaseUrl } : {}),
@@ -489,7 +491,7 @@ async function sliceContext(
   filteredDiffChars: number,
 ): Promise<SliceResult> {
   const empty: SliceResult = { items: [], chars: 0, skippedSensitive: 0, budgetExhausted: false };
-  if (config.maxContextChars === 0) {
+  if (config.maxContextChars === 0 || config.maxContextItems === 0) {
     return empty;
   }
   try {
@@ -497,6 +499,7 @@ async function sliceContext(
       files,
       filteredDiffChars,
       maxContextChars: config.maxContextChars,
+      maxContextItems: config.maxContextItems,
       ...(config.maxTotalChars !== undefined ? { maxTotalChars: config.maxTotalChars } : {}),
       workspace: deps.workspaceReader,
       excludeMatcher,

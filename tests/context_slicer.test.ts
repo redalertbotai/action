@@ -50,6 +50,7 @@ function baseOptions(overrides: Partial<SliceOptions> = {}): SliceOptions {
     files: [FEATURE_DIFF],
     filteredDiffChars: 0,
     maxContextChars: 10_000,
+    maxContextItems: 30,
     workspace: new InMemoryWorkspaceReader(defaultFiles()),
     excludeMatcher: () => false,
     redactor: new Redactor([]),
@@ -106,6 +107,31 @@ describe('sliceRelatedContext: budget and early exits', () => {
     expect(result.items).toEqual([first]);
     expect(result.chars).toBeLessThanOrEqual(budget);
     expect(result.budgetExhausted).toBe(true);
+  });
+
+  it('caps the context by maxContextItems and flags budgetExhausted', async () => {
+    const full = await sliceRelatedContext(baseOptions());
+    expect(full.items.length).toBeGreaterThan(1);
+    const first = full.items[0];
+    if (!first) {
+      throw new Error('expected at least one context item');
+    }
+
+    const result = await sliceRelatedContext(baseOptions({ maxContextItems: 1 }));
+
+    expect(result.items).toEqual([first]);
+    expect(result.budgetExhausted).toBe(true);
+  });
+
+  it('returns an empty slice without touching the workspace when maxContextItems is 0', async () => {
+    const readFile = vi.fn(() => Promise.resolve(null));
+    const listSourceFiles = vi.fn(() => Promise.resolve([]));
+    const workspace: WorkspaceReader = { readFile, listSourceFiles };
+    const result = await sliceRelatedContext(baseOptions({ maxContextItems: 0, workspace }));
+
+    expect(result).toEqual({ items: [], chars: 0, skippedSensitive: 0, budgetExhausted: false });
+    expect(listSourceFiles).not.toHaveBeenCalled();
+    expect(readFile).not.toHaveBeenCalled();
   });
 
   it('closes the budget when maxTotalChars leaves no room after the filtered diff', async () => {

@@ -28,6 +28,7 @@ export interface RawInputs {
   readonly apiUrl?: string;
   readonly maxDiffChars?: string;
   readonly maxContextChars?: string;
+  readonly maxContextItems?: string;
   readonly maxTotalChars?: string;
   readonly excludePaths?: string;
   readonly llmBaseUrl?: string;
@@ -41,8 +42,10 @@ export interface RawInputs {
 
 const DEFAULT_FAIL_ON: FailOn = 'high';
 const DEFAULT_API_URL = 'https://api.redalertbot.ai';
-const DEFAULT_MAX_DIFF_CHARS = 400_000;
-const DEFAULT_MAX_CONTEXT_CHARS = 100_000;
+const DEFAULT_MAX_DIFF_CHARS = 200_000;
+const DEFAULT_MAX_CONTEXT_CHARS = 60_000;
+const DEFAULT_MAX_CONTEXT_ITEMS = 30;
+const MAX_CONTEXT_ITEMS = 30;
 const DEFAULT_MAX_INLINE_COMMENTS = 25;
 const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;
@@ -260,6 +263,13 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     normalize(raw.maxContextChars) ?? String(DEFAULT_MAX_CONTEXT_CHARS),
     'max-context-chars',
   );
+  const maxContextItems = parseNonNegativeInt(
+    normalize(raw.maxContextItems) ?? String(DEFAULT_MAX_CONTEXT_ITEMS),
+    'max-context-items',
+  );
+  if (maxContextItems > MAX_CONTEXT_ITEMS) {
+    throw invalidInput(`max-context-items must not exceed ${String(MAX_CONTEXT_ITEMS)}`);
+  }
   const rawMaxTotalChars = normalize(raw.maxTotalChars);
   const maxTotalChars =
     rawMaxTotalChars !== undefined ? parsePositiveInt(rawMaxTotalChars, 'max-total-chars') : undefined;
@@ -293,6 +303,7 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     apiUrl,
     maxDiffChars,
     maxContextChars,
+    maxContextItems,
     ...(maxTotalChars !== undefined ? { maxTotalChars } : {}),
     excludePaths,
     maxInlineComments,

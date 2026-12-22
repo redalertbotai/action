@@ -44,8 +44,9 @@ describe('parseConfig defaults', () => {
       githubToken: GH_TOKEN,
       failOn: 'high',
       apiUrl: 'https://api.redalertbot.ai',
-      maxDiffChars: 400_000,
-      maxContextChars: 100_000,
+      maxDiffChars: 200_000,
+      maxContextChars: 60_000,
+      maxContextItems: 30,
       excludePaths: [],
       maxInlineComments: 25,
       autoResolve: true,
@@ -62,6 +63,7 @@ describe('parseConfig defaults', () => {
       apiUrl: '',
       maxDiffChars: ' ',
       maxContextChars: '',
+      maxContextItems: '',
       excludePaths: '\n ,',
       llmBaseUrl: '',
       llmApiKey: ' ',
@@ -69,8 +71,9 @@ describe('parseConfig defaults', () => {
     });
     expect(config.failOn).toBe('high');
     expect(config.apiUrl).toBe('https://api.redalertbot.ai');
-    expect(config.maxDiffChars).toBe(400_000);
-    expect(config.maxContextChars).toBe(100_000);
+    expect(config.maxDiffChars).toBe(200_000);
+    expect(config.maxContextChars).toBe(60_000);
+    expect(config.maxContextItems).toBe(30);
     expect(config.excludePaths).toEqual([]);
     expect(config).not.toHaveProperty('llmOverride');
   });
@@ -79,8 +82,9 @@ describe('parseConfig defaults', () => {
     const config = parseConfig({ ...BASE, failOn: 'critical' });
     expect(config.failOn).toBe('critical');
     expect(config.apiUrl).toBe('https://api.redalertbot.ai');
-    expect(config.maxDiffChars).toBe(400_000);
-    expect(config.maxContextChars).toBe(100_000);
+    expect(config.maxDiffChars).toBe(200_000);
+    expect(config.maxContextChars).toBe(60_000);
+    expect(config.maxContextItems).toBe(30);
     expect(config.excludePaths).toEqual([]);
   });
 
@@ -177,6 +181,15 @@ describe('numeric budgets', () => {
 
   it('accepts max-context-chars of 0', () => {
     expect(parseConfig({ ...BASE, maxContextChars: '0' }).maxContextChars).toBe(0);
+  });
+
+  it('caps max-context-items at the API hard limit', () => {
+    expect(parseConfig({ ...BASE, maxContextItems: '0' }).maxContextItems).toBe(0);
+    expect(parseConfig({ ...BASE, maxContextItems: '30' }).maxContextItems).toBe(30);
+    const error = errorOf(() => parseConfig({ ...BASE, maxContextItems: '31' }));
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('max-context-items');
+    expect(error.message).toContain('30');
   });
 
   it('rejects max-diff-chars of 0', () => {

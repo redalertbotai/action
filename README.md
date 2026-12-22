@@ -82,8 +82,9 @@ so the merge request base commit is available.
 | `gitlab-auth` | no | `private-token` | GitLab auth mode: `private-token` (PRIVATE-TOKEN header) or `job-token` (JOB-TOKEN header, GitLab 16.0+). |
 | `fail-on` | no | `high` | Lowest severity that fails the step: `critical`, `high`, `medium`, `low`, `none`. `none` never fails. |
 | `api-url` | no | `https://api.redalertbot.ai` | API base URL. HTTPS required unless `localhost`/`127.0.0.1`. |
-| `max-diff-chars` | no | `400000` | Max characters of filtered diff sent to the API. |
-| `max-context-chars` | no | `100000` | Max characters of related code context sent to the API. |
+| `max-diff-chars` | no | `200000` | Max characters of filtered diff sent to the API. |
+| `max-context-chars` | no | `60000` | Max characters of related code context sent to the API. |
+| `max-context-items` | no | `30` | Max related-context snippets sent to the API (`0` to `30`). |
 | `max-total-chars` | no | `''` | Optional combined cap for filtered diff plus related context. Defaults to `max-diff-chars` + `max-context-chars`. |
 | `exclude-paths` | no | `''` | Comma-separated glob patterns excluded from analysis. |
 | `llm-base-url` | no | `''` | Optional BYOK base URL (all-or-none with the two below). |
@@ -93,9 +94,11 @@ so the merge request base commit is available.
 | `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`). |
 | `post-clean-review` | no | `false` | Post a single clean review when the analysis reports no findings (`true` or `false`). |
 
-`max-diff-chars` + `max-context-chars` must not exceed **2,000,000** characters combined (runner
-memory sanity guard). The action validates payloads against the configured budget; the API
-enforces the runtime ceiling (`413`/`422`).
+`max-diff-chars` and `max-context-chars` default to the API defaults (**200,000** and **60,000**).
+`max-context-items` mirrors the API hard cap of **30** snippets. Raise the character budgets only
+when the API runtime limits are raised as well; the API remains the source of truth and rejects
+larger payloads with `413`/`422`. The runner still rejects a combined diff + context budget above
+**2,000,000** characters.
 
 ## Outputs
 
