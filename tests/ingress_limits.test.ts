@@ -21,8 +21,8 @@ const SERVER_LIMITS: IngressLimits = {
 
 const CONFIGURED: ConfiguredIngressLimits = {
   maxDiffChars: 200_000,
-  maxContextChars: 60_000,
-  maxContextItems: 30,
+  maxContextChars: 100_000,
+  maxContextItems: 100,
 };
 
 function json(status: number, body: unknown): Response {
@@ -59,10 +59,20 @@ describe('resolveIngressLimits', () => {
     const effective = resolveIngressLimits(CONFIGURED, {
       maxDiffChars: 300_000,
       maxPayloadChars: 900_000,
-      maxRelatedContextItems: 50,
-      maxRelatedContextChars: 90_000,
+      maxRelatedContextItems: 120,
+      maxRelatedContextChars: 150_000,
     });
     expect(effective).toEqual(CONFIGURED);
+  });
+
+  it('applies raised backoffice related-context limits up to the configured ceiling', () => {
+    const effective = resolveIngressLimits(CONFIGURED, {
+      ...SERVER_LIMITS,
+      maxRelatedContextItems: 45,
+      maxRelatedContextChars: 100_000,
+    });
+    expect(effective.maxContextItems).toBe(45);
+    expect(effective.maxContextChars).toBe(100_000);
   });
 
   it('clamps to smaller server limits', () => {

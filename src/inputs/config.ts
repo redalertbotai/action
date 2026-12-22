@@ -44,9 +44,9 @@ export interface RawInputs {
 const DEFAULT_FAIL_ON: FailOn = 'high';
 const DEFAULT_API_URL = 'https://api.redalertbot.ai';
 const DEFAULT_MAX_DIFF_CHARS = 200_000;
-const DEFAULT_MAX_CONTEXT_CHARS = 60_000;
-const DEFAULT_MAX_CONTEXT_ITEMS = 30;
-const MAX_CONTEXT_ITEMS = 30;
+const DEFAULT_MAX_CONTEXT_CHARS = 100_000;
+const DEFAULT_MAX_CONTEXT_ITEMS = 100;
+const MAX_CONTEXT_ITEMS = 100;
 const DEFAULT_MAX_INLINE_COMMENTS = 25;
 const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;

@@ -777,9 +777,9 @@ describe('API contract mapping', () => {
     };
   }
 
-  it('caps relatedContext at 30 items', () => {
-    const items = Array.from({ length: 35 }, (_, index) => relatedItem(index));
-    expect(toAnalysisRelatedContext(items)).toHaveLength(30);
+  it('caps relatedContext at 100 items', () => {
+    const items = Array.from({ length: 105 }, (_, index) => relatedItem(index));
+    expect(toAnalysisRelatedContext(items)).toHaveLength(100);
   });
 
   it('caps each relatedContext content at 15000 chars', () => {
@@ -787,9 +787,9 @@ describe('API contract mapping', () => {
     expect(mapped?.content).toHaveLength(15_000);
   });
 
-  it('caps the relatedContext total at 60000 chars', () => {
-    const items = Array.from({ length: 5 }, (_, index) => relatedItem(index, 'x'.repeat(15_000)));
-    expect(toAnalysisRelatedContext(items)).toHaveLength(4);
+  it('caps the relatedContext total at 100000 chars', () => {
+    const items = Array.from({ length: 11 }, (_, index) => relatedItem(index, 'x'.repeat(10_000)));
+    expect(toAnalysisRelatedContext(items)).toHaveLength(10);
   });
 
   it('caps existingThreads at 200 and maps status', () => {

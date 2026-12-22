@@ -45,13 +45,13 @@ inputs:
     required: false
     default: '200000'
   max-context-chars:
-    description: 'Maximum characters of related code context sent to the API (0 to 60000 recommended).'
+    description: 'Maximum characters of related code context sent to the API (0 to 100000).'
     required: false
-    default: '60000'
+    default: '100000'
   max-context-items:
-    description: 'Maximum related-context snippets sent to the API (0 to 30).'
+    description: 'Maximum related-context snippets sent to the API (0 to 100).'
     required: false
-    default: '30'
+    default: '100'
   max-total-chars:
     description: 'Optional combined cap for filtered diff plus related context characters. Defaults to max-diff-chars + max-context-chars.'
     required: false

@@ -13,9 +13,9 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
-- Align `max-diff-chars` and `max-context-chars` defaults with the API (`200000` and `60000`) and
-  add `max-context-items` (default `30`) so the action cannot submit more related-context snippets
-  than the API accepts.
+- Align `max-diff-chars` and `max-context-chars` ceilings with the API (`200000` and `100000`) and
+  raise `max-context-items` to the API hard cap of `100` (default `100000` chars and `100` items)
+  so related-context limits raised in the backoffice take effect on the next run.
 - GitHub publication now renders the full summary and metrics inside the main review body and
   updates the previous bot review in place instead of posting a separate issue comment.
 - `post-clean-review: true` now publishes the single clean review it promises; when disabled,
