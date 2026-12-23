@@ -60,7 +60,7 @@ export function createRunnerDeps(env: ActionEnv = process.env): Promise<ActionDe
 function createGitProvider(env: ActionEnv): (config: ActionConfig) => Promise<GitProviderAdapter> {
   let cached: Promise<GitProviderAdapter> | undefined;
   return (config: ActionConfig): Promise<GitProviderAdapter> => {
-    cached ??= config.provider === 'gitlab' ? createGitLabProvider(config, env) : createGitHubProvider();
+    cached ??= config.provider === 'gitlab' ? createGitLabProvider(config, env) : createGitHubProvider(config);
     return cached;
   };
 }
@@ -94,11 +94,12 @@ function createGitLabProvider(config: ActionConfig, env: ActionEnv): Promise<Git
  * Builds the GitHub adapter from the bundled Octokit client. `@actions/github` is imported
  * statically so the self-contained action bundle never resolves packages at runtime.
  */
-function createGitHubProvider(): Promise<GitProviderAdapter> {
+function createGitHubProvider(config: ActionConfig): Promise<GitProviderAdapter> {
   const client = getOctokit(core.getInput('github-token')) as unknown as GitHubClient;
   return Promise.resolve(
     new GitHubProviderAdapter({
       client,
+      ...(config.botLogin !== undefined ? { botLogin: config.botLogin } : {}),
       logger: {
         info: (message) => {
           core.info(message);

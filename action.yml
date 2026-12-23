@@ -93,7 +93,7 @@ inputs:
     required: false
     default: 'false'
   bot-login:
-    description: 'Optional GitHub login of the bot/app actor that owns this Action. review_requested runs only when requested_reviewer.login matches it; when empty any Bot or [bot] login is accepted.'
+    description: 'GitHub login of the bot/app actor that owns this Action. Required to accept review_requested, trust Red Alert thread markers, and clear CHANGES_REQUESTED reviews; when empty those guards fail closed.'
     required: false
     default: ''
   include-readme:

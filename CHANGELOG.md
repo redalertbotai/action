@@ -16,6 +16,9 @@ All notable changes to this project are documented in this file. The format foll
 - `min-severity-to-block`, `auto-approve-when-clean` and `bot-login` inputs; when no blocking
   findings remain and the bot has an active `CHANGES_REQUESTED` review, the action submits an
   `APPROVE` review or dismisses the previous bot review and records the unlock in the summary.
+- Hardened guards: `review_requested`, thread markers and blocking-review discovery require the
+  configured `bot-login` (matching reviewer/comment/review author), and skipped events no longer
+  emit `APPROVED` outputs.
 - Optional `language` input (`auto` or BCP-47, max 16 chars, aligned with the API), plus PR/MR title and description
   propagation in the analysis payload (`pr_title` and `pr_description`, redacted and capped at
   4000 characters).

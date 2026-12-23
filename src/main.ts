@@ -413,7 +413,6 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     });
     if (!guard.allowed) {
       deps.info(redactor.redact(`Event skipped: ${guard.reason ?? 'not applicable'}.`));
-      applyOutputs(deps, '', 0, 'NONE', 'APPROVED');
       return { kind: 'completed', failed: false, highestSeverity: 'NONE' };
     }
     const context = resolveContext(deps.env, payload, provider);

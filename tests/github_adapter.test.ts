@@ -635,22 +635,69 @@ describe('GitHubProviderAdapter blocking review management', () => {
   it('returns the active bot CHANGES_REQUESTED review', async () => {
     const m = makeClient();
     m.paginate.mockResolvedValueOnce([
-      { id: 10, body: 'human', state: 'CHANGES_REQUESTED' },
-      { id: 77, body: SUMMARY_BODY, state: 'CHANGES_REQUESTED' },
-      { id: 80, body: SUMMARY_BODY, state: 'DISMISSED' },
+      { id: 10, body: 'human', state: 'CHANGES_REQUESTED', user: { login: 'reviewer' } },
+      {
+        id: 77,
+        body: SUMMARY_BODY,
+        state: 'CHANGES_REQUESTED',
+        user: { login: 'red-alert-bot[bot]' },
+      },
+      {
+        id: 80,
+        body: SUMMARY_BODY,
+        state: 'DISMISSED',
+        user: { login: 'red-alert-bot[bot]' },
+      },
     ]);
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: 'red-alert-bot[bot]',
+    });
 
     await expect(adapter.readActiveChangesRequestedReview(PR)).resolves.toEqual({ reviewId: 77 });
+  });
+
+  it('ignores a human CHANGES_REQUESTED review that merely contains the bot marker', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([
+      {
+        id: 91,
+        body: SUMMARY_BODY,
+        state: 'CHANGES_REQUESTED',
+        user: { login: 'reviewer' },
+      },
+    ]);
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: 'red-alert-bot[bot]',
+    });
+
+    await expect(adapter.readActiveChangesRequestedReview(PR)).resolves.toBeUndefined();
   });
 
   it('returns undefined when the latest bot review is not CHANGES_REQUESTED', async () => {
     const m = makeClient();
     m.paginate.mockResolvedValueOnce([
-      { id: 77, body: SUMMARY_BODY, state: 'CHANGES_REQUESTED' },
-      { id: 78, body: SUMMARY_BODY, state: 'APPROVED' },
+      {
+        id: 77,
+        body: SUMMARY_BODY,
+        state: 'CHANGES_REQUESTED',
+        user: { login: 'red-alert-bot[bot]' },
+      },
+      {
+        id: 78,
+        body: SUMMARY_BODY,
+        state: 'APPROVED',
+        user: { login: 'red-alert-bot[bot]' },
+      },
     ]);
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: 'red-alert-bot[bot]',
+    });
 
     await expect(adapter.readActiveChangesRequestedReview(PR)).resolves.toBeUndefined();
   });

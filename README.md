@@ -30,8 +30,7 @@ jobs:
   review:
     if: >
       github.event.action != 'review_requested' ||
-      github.event.requested_reviewer.type == 'Bot' ||
-      endsWith(github.event.requested_reviewer.login, '[bot]')
+      (vars.REDALERT_BOT_LOGIN != '' && github.event.requested_reviewer.login == vars.REDALERT_BOT_LOGIN)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,14 +41,16 @@ jobs:
         with:
           saas-api-key: ${{ secrets.RED_ALERT_BOT_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          bot-login: ${{ vars.REDALERT_BOT_LOGIN }}
 ```
 
-The workflow guard avoids loops: `review_requested` runs only when the requested reviewer is the
-bot/app actor, and forces a fresh backend attempt (`POST /v1/analyses/pr?forceReanalyze=true`) even
+The workflow guard avoids loops: `review_requested` runs only when the requested reviewer matches
+`bot-login` (configure it in repository variables as `REDALERT_BOT_LOGIN`), and forces a fresh backend attempt (`POST /v1/analyses/pr?forceReanalyze=true`) even
 for an already analyzed commit, sending `existingThreads[]` with `status`
 (`RESOLVED`/`UNRESOLVED`) and the latest `developerReply` so the engine can re-evaluate resolved or
 contested threads. The action also guards `pull_request_review_thread` payloads (only threads
-carrying the hidden `<!-- rca-finding: ... -->` marker are processed); GitHub Actions does not
+written by the configured bot and carrying the hidden `<!-- rca-finding: ... -->` marker are
+processed); GitHub Actions does not
 expose that webhook as a native workflow trigger, so wire it through `repository_dispatch` or an
 external webhook bridge if you need thread-resolved reruns.
 
@@ -116,7 +117,7 @@ so the merge request base commit is available.
 | `post-clean-review` | no | `false` | Post a single clean review when the analysis reports no findings (`true` or `false`). |
 | `min-severity-to-block` | no | `high` | Lowest open-finding severity that blocks the PR: `critical`, `high`, `medium`, `low` or `none`. |
 | `auto-approve-when-clean` | no | `false` | When no blocking findings remain and the bot has an active `CHANGES_REQUESTED` review, submit an `APPROVE` review (`true`) or dismiss the previous bot review (`false`). |
-| `bot-login` | no | `''` | Optional bot/app login for the `review_requested` guard; when empty any `Bot`/`[bot]` reviewer is accepted. |
+| `bot-login` | no | `''` | Bot/app login required for the `review_requested` guard, thread-marker trust, and `CHANGES_REQUESTED` unlock/dismiss; when empty those guards fail closed. |
 
 `max-diff-chars` defaults to **200,000**, and `max-context-chars`/`max-context-items` default to
 the API maximums (**100,000** characters and **100** snippets). The dynamic API limits clamp these

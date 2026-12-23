@@ -6,47 +6,59 @@ import {
 } from '../src/source/event_guard';
 
 const BOT_BODY = '**High** SQL injection\n<!-- rca-finding: fp-1 ruleId=SEC-SQLI -->';
+const BOT_LOGIN = 'red-alert-bot[bot]';
+const BOT_COMMENT = { body: BOT_BODY, user: { login: BOT_LOGIN } };
 
 describe('isActionBotReviewer', () => {
-  it('accepts Bot types and [bot] logins by default', () => {
-    expect(isActionBotReviewer({ login: 'some-app[bot]', type: 'Bot' }, undefined)).toBe(true);
-    expect(isActionBotReviewer({ login: 'red-alert[bot]', type: 'User' }, undefined)).toBe(true);
+  it('rejects bot and human reviewers when bot-login is not configured', () => {
+    expect(isActionBotReviewer({ login: 'some-app[bot]', type: 'Bot' }, undefined)).toBe(false);
+    expect(isActionBotReviewer({ login: 'red-alert[bot]', type: 'User' }, '')).toBe(false);
   });
 
-  it('rejects human reviewers', () => {
-    expect(isActionBotReviewer({ login: 'octocat', type: 'User' }, undefined)).toBe(false);
-    expect(isActionBotReviewer(null, undefined)).toBe(false);
-    expect(isActionBotReviewer({ login: '', type: 'Bot' }, undefined)).toBe(false);
+  it('rejects human and other bot reviewers', () => {
+    expect(isActionBotReviewer({ login: 'octocat', type: 'User' }, BOT_LOGIN)).toBe(false);
+    expect(isActionBotReviewer({ login: 'other-bot[bot]', type: 'Bot' }, BOT_LOGIN)).toBe(false);
+    expect(isActionBotReviewer(null, BOT_LOGIN)).toBe(false);
+    expect(isActionBotReviewer({ login: '', type: 'Bot' }, BOT_LOGIN)).toBe(false);
   });
 
   it('matches the configured bot-login case-insensitively', () => {
     expect(isActionBotReviewer({ login: 'RedAlertApp', type: 'User' }, ' redalertapp ')).toBe(true);
-    expect(isActionBotReviewer({ login: 'other-bot[bot]', type: 'Bot' }, 'redalertapp')).toBe(false);
+    expect(isActionBotReviewer({ login: BOT_LOGIN, type: 'Bot' }, BOT_LOGIN)).toBe(true);
   });
 });
 
 describe('threadHasRedAlertMarker', () => {
-  it('detects the marker in thread comments arrays and node lists', () => {
-    expect(threadHasRedAlertMarker({ thread: { comments: [{ body: BOT_BODY }] } })).toBe(true);
+  it('detects the marker in comments authored by the configured bot', () => {
+    expect(threadHasRedAlertMarker({ thread: { comments: [BOT_COMMENT] } }, BOT_LOGIN)).toBe(true);
     expect(
-      threadHasRedAlertMarker({ thread: { comments: { nodes: [{ body: BOT_BODY }] } } }),
+      threadHasRedAlertMarker({ thread: { comments: { nodes: [BOT_COMMENT] } } }, BOT_LOGIN),
     ).toBe(true);
-    expect(threadHasRedAlertMarker({ comment: { body: BOT_BODY } })).toBe(true);
+    expect(
+      threadHasRedAlertMarker({ comment: { ...BOT_COMMENT, author: { login: BOT_LOGIN } } }, BOT_LOGIN),
+    ).toBe(true);
   });
 
-  it('ignores human threads without the marker', () => {
+  it('ignores human threads and spoofed markers from other authors', () => {
     expect(
-      threadHasRedAlertMarker({ thread: { comments: [{ body: 'Please fix this' }] } }),
+      threadHasRedAlertMarker({ thread: { comments: [{ body: 'Please fix this' }] } }, BOT_LOGIN),
     ).toBe(false);
-    expect(threadHasRedAlertMarker({ thread: { comments: [] } })).toBe(false);
+    expect(
+      threadHasRedAlertMarker(
+        { thread: { comments: [{ body: BOT_BODY, user: { login: 'attacker' } }] } },
+        BOT_LOGIN,
+      ),
+    ).toBe(false);
+    expect(threadHasRedAlertMarker({ thread: { comments: [BOT_COMMENT] } }, undefined)).toBe(false);
+    expect(threadHasRedAlertMarker({ thread: { comments: [] } }, BOT_LOGIN)).toBe(false);
   });
 });
 
 describe('evaluateEventGuard', () => {
   it('allows review_requested for the bot actor and forces reanalysis', () => {
     const decision = evaluateEventGuard(
-      { action: 'review_requested', requested_reviewer: { login: 'red-alert-bot[bot]', type: 'Bot' } },
-      { eventName: 'pull_request' },
+      { action: 'review_requested', requested_reviewer: { login: BOT_LOGIN, type: 'Bot' } },
+      { eventName: 'pull_request', botLogin: BOT_LOGIN },
     );
     expect(decision).toEqual({ allowed: true, forceReanalyze: true });
   });
@@ -54,7 +66,7 @@ describe('evaluateEventGuard', () => {
   it('skips review_requested for a human reviewer', () => {
     const decision = evaluateEventGuard(
       { action: 'review_requested', requested_reviewer: { login: 'octocat', type: 'User' } },
-      { eventName: 'pull_request' },
+      { eventName: 'pull_request', botLogin: BOT_LOGIN },
     );
     expect(decision.allowed).toBe(false);
     expect(decision.forceReanalyze).toBe(false);
@@ -64,9 +76,9 @@ describe('evaluateEventGuard', () => {
     const decision = evaluateEventGuard(
       {
         action: 'resolved',
-        thread: { comments: [{ body: BOT_BODY }] },
+        thread: { comments: [BOT_COMMENT] },
       },
-      { eventName: 'pull_request_review_thread' },
+      { eventName: 'pull_request_review_thread', botLogin: BOT_LOGIN },
     );
     expect(decision).toEqual({ allowed: true, forceReanalyze: true });
   });
@@ -75,9 +87,9 @@ describe('evaluateEventGuard', () => {
     const decision = evaluateEventGuard(
       {
         action: 'resolved',
-        thread: { comments: [{ body: 'Human thread' }] },
+        thread: { comments: [{ body: 'Human thread', user: { login: 'octocat' } }] },
       },
-      { eventName: 'pull_request_review_thread' },
+      { eventName: 'pull_request_review_thread', botLogin: BOT_LOGIN },
     );
     expect(decision.allowed).toBe(false);
   });

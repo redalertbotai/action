@@ -29,11 +29,25 @@ export interface GuardEventPayload {
           | { readonly nodes?: readonly unknown[] | undefined }
           | null
           | undefined;
-        readonly comment?: { readonly body?: string | null | undefined } | null | undefined;
+        readonly comment?:
+    | {
+        readonly body?: string | null | undefined;
+        readonly user?: { readonly login?: string | null | undefined } | null | undefined;
+        readonly author?: { readonly login?: string | null | undefined } | null | undefined;
       }
     | null
     | undefined;
-  readonly comment?: { readonly body?: string | null | undefined } | null | undefined;
+      }
+    | null
+    | undefined;
+  readonly comment?:
+    | {
+        readonly body?: string | null | undefined;
+        readonly user?: { readonly login?: string | null | undefined } | null | undefined;
+        readonly author?: { readonly login?: string | null | undefined } | null | undefined;
+      }
+    | null
+    | undefined;
   readonly pull_request?:
     | {
         readonly number?: number | undefined;
@@ -63,8 +77,6 @@ export interface EventGuardDecision {
 }
 
 const FINDING_MARKER_PATTERN = new RegExp(`<!--\\s*${FINDING_MARKER}:`);
-const BOT_LOGIN_PATTERN = /\[bot\]$/i;
-const KNOWN_ACTION_LOGIN_PATTERN = /red[-_]?alert/i;
 
 /** Returns the trimmed, lowercase event name, or the inferred event from the payload. */
 function eventNameOf(payload: GuardEventPayload, explicit: string | undefined): string {
@@ -79,38 +91,63 @@ function eventNameOf(payload: GuardEventPayload, explicit: string | undefined): 
   return 'pull_request';
 }
 
-/** Returns `true` when the reviewer is the Action's bot/app actor. */
+/** Returns `true` only when the reviewer matches the configured bot/app login. */
 export function isActionBotReviewer(
   reviewer: GuardEventPayload['requested_reviewer'],
   botLogin: string | undefined,
 ): boolean {
   const login = reviewer?.login?.trim();
+  const configured = botLogin?.trim();
   if (login === undefined || login.length === 0) {
     return false;
   }
-  const configured = botLogin?.trim();
-  if (configured !== undefined && configured.length > 0) {
-    return login.toLowerCase() === configured.toLowerCase();
+  if (configured === undefined || configured.length === 0) {
+    return false;
   }
-  const type = reviewer?.type?.trim().toLowerCase();
-  if (type === 'bot') {
-    return true;
-  }
-  return BOT_LOGIN_PATTERN.test(login) || KNOWN_ACTION_LOGIN_PATTERN.test(login);
+  return login.toLowerCase() === configured.toLowerCase();
 }
 
-/** Collects every comment body carried by a review-thread payload, defensively. */
-function collectThreadBodies(payload: GuardEventPayload): string[] {
-  const bodies: string[] = [];
+/** One comment body and its author login, when carried by the payload. */
+interface ThreadCommentEntry {
+  readonly body: string;
+  readonly authorLogin?: string | undefined;
+}
+
+/** Extracts author login from common GitHub payload shapes (`user.login` / `author.login`). */
+function authorLoginOf(value: object): string | undefined {
+  const record = value as {
+    user?: { login?: unknown } | null;
+    author?: { login?: unknown } | null;
+    login?: unknown;
+  };
+  for (const candidate of [record.user?.login, record.author?.login, record.login]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+/** Collects every comment body and author carried by a review-thread payload, defensively. */
+function collectThreadComments(payload: GuardEventPayload): ThreadCommentEntry[] {
+  const entries: ThreadCommentEntry[] = [];
   const push = (value: unknown): void => {
     if (typeof value === 'string') {
-      bodies.push(value);
-    } else if (typeof value === 'object' && value !== null && 'body' in value) {
-      const body = (value as { body?: unknown }).body;
-      if (typeof body === 'string') {
-        bodies.push(body);
-      }
+      entries.push({ body: value });
+      return;
     }
+    if (typeof value !== 'object' || value === null) {
+      return;
+    }
+    const body = (value as { body?: unknown }).body;
+    if (typeof body !== 'string') {
+      return;
+    }
+    const authorLogin = authorLoginOf(value);
+    entries.push({
+      body,
+      ...(authorLogin !== undefined ? { authorLogin } : {}),
+    });
   };
   const thread = payload.thread;
   if (thread !== null && thread !== undefined) {
@@ -131,12 +168,23 @@ function collectThreadBodies(payload: GuardEventPayload): string[] {
     }
   }
   push(payload.comment);
-  return bodies;
+  return entries;
 }
 
-/** Returns `true` when at least one thread comment carries the Red Alert finding marker. */
-export function threadHasRedAlertMarker(payload: GuardEventPayload): boolean {
-  return collectThreadBodies(payload).some((body) => FINDING_MARKER_PATTERN.test(body));
+/** Returns `true` only when a thread comment by the configured bot carries the marker. */
+export function threadHasRedAlertMarker(
+  payload: GuardEventPayload,
+  botLogin: string | undefined,
+): boolean {
+  const configured = botLogin?.trim().toLowerCase();
+  if (configured === undefined || configured.length === 0) {
+    return false;
+  }
+  return collectThreadComments(payload).some(
+    (entry) =>
+      FINDING_MARKER_PATTERN.test(entry.body) &&
+      entry.authorLogin?.toLowerCase() === configured,
+  );
 }
 
 /**
@@ -156,7 +204,7 @@ export function evaluateEventGuard(
     action === 'resolved' ||
     action === 'unresolved';
   if (isThreadEvent) {
-    if (!threadHasRedAlertMarker(payload)) {
+    if (!threadHasRedAlertMarker(payload, options.botLogin)) {
       return {
         allowed: false,
         forceReanalyze: false,

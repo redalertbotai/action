@@ -158,6 +158,7 @@ interface RestReview {
   readonly id: number;
   readonly body?: string | null;
   readonly state?: string | null;
+  readonly user?: { readonly login?: string | null } | null;
 }
 
 /** Recognizes consolidated reviews and legacy review bodies written before the marker existed. */
@@ -263,6 +264,8 @@ function toInlineComments(comments: readonly InlineComment[]): {
 export interface GitHubProviderAdapterOptions {
   readonly client: GitHubClient;
   readonly logger: Logger;
+  /** Configured bot/app login; required to trust bot-authored reviews for unlock/dismiss. */
+  readonly botLogin?: string | undefined;
 }
 
 /** GitHub adapter backed by GraphQL (threads) and REST (reviews, comments). */
@@ -271,10 +274,12 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
   private writable = true;
   private readonly client: GitHubClient;
   private readonly logger: Logger;
+  private readonly botLogin: string | undefined;
 
   constructor(options: GitHubProviderAdapterOptions) {
     this.client = options.client;
     this.logger = options.logger;
+    this.botLogin = options.botLogin?.trim();
   }
 
   get canWrite(): boolean {
@@ -432,6 +437,17 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
     }
   }
 
+  private isOwnBotReview(review: RestReview): boolean {
+    if (!isBotReviewBody(review.body)) {
+      return false;
+    }
+    if (this.botLogin === undefined || this.botLogin.length === 0) {
+      return false;
+    }
+    const author = review.user?.login?.trim();
+    return author !== undefined && author.toLowerCase() === this.botLogin.toLowerCase();
+  }
+
   async readActiveChangesRequestedReview(pr: PrRef): Promise<ActiveBlockingReview | undefined> {
     const reviews = await this.client.paginate<RestReview>(
       'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews',
@@ -439,7 +455,7 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
     );
     let latestDecisive: RestReview | undefined;
     for (const review of reviews) {
-      if (!isBotReviewBody(review.body)) {
+      if (!this.isOwnBotReview(review)) {
         continue;
       }
       if (review.state === 'CHANGES_REQUESTED' || review.state === 'APPROVED') {
@@ -491,9 +507,13 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
     );
     let found: RestReview | undefined;
     for (const review of reviews) {
-      if (isBotReviewBody(review.body)) {
-        found = review;
+      if (!isBotReviewBody(review.body)) {
+        continue;
       }
+      if (this.botLogin !== undefined && this.botLogin.length > 0 && !this.isOwnBotReview(review)) {
+        continue;
+      }
+      found = review;
     }
     return found;
   }

@@ -86,6 +86,7 @@ const WORKSPACE_FILES: Record<string, string> = {
 const INPUTS: Record<string, string> = {
   'saas-api-key': SAAS_KEY,
   'github-token': GH_TOKEN,
+  'bot-login': 'red-alert-bot[bot]',
   'fail-on': 'high',
   'api-url': 'https://api.redalertbot.ai',
   'max-diff-chars': '100000',
@@ -664,7 +665,7 @@ describe('runAction', () => {
       action: 'review_requested',
       requested_reviewer: { login: 'octocat', type: 'User' },
     };
-    const { deps, fetchCalls } = makeDeps({
+    const { deps, fetchCalls, outputs } = makeDeps({
       readTextFile: (filePath) =>
         Promise.resolve(filePath === EVENT_PATH ? JSON.stringify(payload) : ''),
     });
@@ -673,6 +674,7 @@ describe('runAction', () => {
 
     expect(outcome).toMatchObject({ kind: 'completed', failed: false });
     expect(fetchCalls).toHaveLength(0);
+    expect(Object.keys(outputs)).toHaveLength(0);
   });
 
   it('runs review_thread events only when the thread carries a Red Alert marker', async () => {
@@ -681,7 +683,12 @@ describe('runAction', () => {
       action: 'resolved',
       thread: {
         node_id: 'PRRT_1',
-        comments: [{ body: 'Finding\n<!-- rca-finding: fp-1 ruleId=SEC-SQLI -->' }],
+        comments: [
+          {
+            body: 'Finding\n<!-- rca-finding: fp-1 ruleId=SEC-SQLI -->',
+            user: { login: 'red-alert-bot[bot]' },
+          },
+        ],
       },
     };
     const marked = makeDeps({
@@ -698,7 +705,10 @@ describe('runAction', () => {
     const withoutMarker = {
       ...EVENT,
       action: 'resolved',
-      thread: { node_id: 'PRRT_2', comments: [{ body: 'Human discussion only' }] },
+      thread: {
+        node_id: 'PRRT_2',
+        comments: [{ body: 'Human discussion only', user: { login: 'octocat' } }],
+      },
     };
     const unmarked = makeDeps({
       readTextFile: (filePath) =>
@@ -715,7 +725,12 @@ describe('runAction', () => {
       action: 'resolved',
       thread: {
         node_id: 'PRRT_3',
-        comments: [{ body: 'Finding\n<!-- rca-finding: fp-resolved ruleId=SEC-SQLI -->' }],
+        comments: [
+          {
+            body: 'Finding\n<!-- rca-finding: fp-resolved ruleId=SEC-SQLI -->',
+            user: { login: 'red-alert-bot[bot]' },
+          },
+        ],
       },
     };
     const thread: ExistingThread = {
