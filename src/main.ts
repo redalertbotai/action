@@ -327,7 +327,10 @@ function sanitizeDeveloperReply(
   if (value === undefined) {
     return undefined;
   }
-  const stripped = value.replace(/<!--[\s\S]*?-->/g, '').trim();
+  const stripped = value
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/[\u200B-\u200D\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim();
   if (stripped.length === 0) {
     return undefined;
   }
@@ -521,6 +524,12 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const fails = shouldFail(highest, config.failOn);
     const findings = analysis.findings;
     const blockingFindingsCount = countBlockingFindings(findings, config.minSeverityToBlock);
+    const unresolvedDeveloperReply = existingThreads.some(
+      (thread) =>
+        !thread.resolved &&
+        thread.developerReply !== undefined &&
+        thread.developerReply.trim().length > 0,
+    );
     const activeBlockingReview = await readActiveBlockingReview(
       deps,
       redactor,
@@ -529,10 +538,18 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       blockingFindingsCount,
     );
     const supportsInspection = typeof adapter.readActiveChangesRequestedReview === 'function';
+    const canUnlock = blockingFindingsCount === 0 && !unresolvedDeveloperReply;
+    if (blockingFindingsCount === 0 && unresolvedDeveloperReply && activeBlockingReview !== undefined) {
+      deps.warning(
+        redactor.redact(
+          'Automatic unlock skipped: an unresolved thread has a developer reply; resolve the thread before clearing CHANGES_REQUESTED.',
+        ),
+      );
+    }
     const unlockMode: 'approved' | 'dismissed' | undefined =
-      blockingFindingsCount === 0 && config.autoApproveWhenClean && (activeBlockingReview !== undefined || !supportsInspection)
+      canUnlock && config.autoApproveWhenClean && (activeBlockingReview !== undefined || !supportsInspection)
         ? 'approved'
-        : blockingFindingsCount === 0 && !config.autoApproveWhenClean && activeBlockingReview !== undefined
+        : canUnlock && !config.autoApproveWhenClean && activeBlockingReview !== undefined
           ? 'dismissed'
           : undefined;
     const plannedReview = planReview({
@@ -540,12 +557,16 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       existingThreads,
       files: res.files,
       maxInlineComments: config.maxInlineComments,
-      autoResolve: config.autoResolve,
+      autoResolve: config.autoResolve && !unresolvedDeveloperReply,
       failOn: config.failOn,
       headSha: context.headSha,
     });
+    const reviewWithoutApproval =
+      unresolvedDeveloperReply && plannedReview.decision === 'APPROVE'
+        ? { ...plannedReview, decision: 'COMMENT' as const }
+        : plannedReview;
     const plan: ReviewPlan =
-      unlockMode === 'approved' ? { ...plannedReview, decision: 'APPROVE' } : plannedReview;
+      unlockMode === 'approved' ? { ...reviewWithoutApproval, decision: 'APPROVE' } : reviewWithoutApproval;
     const decision = toOutputDecision(plan.decision);
     const activeCount = findings.filter((f: Finding) => f.active).length;
 
@@ -557,7 +578,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       prRef,
       plan,
       context.headSha,
-      config.postCleanReview && unlockMode !== 'dismissed',
+      config.postCleanReview && unlockMode !== 'dismissed' && !unresolvedDeveloperReply,
       unlockMode === 'approved',
     );
     const unlockResult = await applyBlockingUnlock(
