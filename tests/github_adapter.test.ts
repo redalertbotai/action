@@ -570,6 +570,39 @@ describe('GitHubProviderAdapter.publishReview', () => {
     expect(adapter.canWrite).toBe(true);
   });
 
+  it('publishes COMMENT but keeps blocking reviews when unlock was not authorized', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValue([
+      {
+        id: 77,
+        body: SUMMARY_BODY,
+        state: 'CHANGES_REQUESTED',
+        user: { login: BOT_LOGIN },
+      },
+    ]);
+    m.createReview
+      .mockRejectedValueOnce(
+        Object.assign(new Error('cannot approve its own pull request'), { status: 422 }),
+      )
+      .mockResolvedValueOnce({});
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const outcome = await adapter.publishReview(
+      PR,
+      emptyPlan({ decision: 'APPROVE', hasChanges: true }),
+      { cleanReview: true },
+    );
+
+    expect(outcome).toEqual({ posted: true, degraded: true, reason: 'not-allowed-approve' });
+    expect(m.dismissReview).not.toHaveBeenCalled();
+    expect(m.createReview).toHaveBeenCalledTimes(2);
+    expect(m.createReview.mock.calls[1]?.[0]).toMatchObject({ event: 'COMMENT' });
+  });
+
   it('does not dismiss blocking reviews when the fallback COMMENT publication fails', async () => {
     const m = makeClient();
     m.paginate.mockResolvedValue([
@@ -665,7 +698,7 @@ describe('GitHubProviderAdapter.publishReview', () => {
     const outcome = await adapter.publishReview(
       PR,
       emptyPlan({ decision: 'APPROVE', hasChanges: true }),
-      { cleanReview: true },
+      { cleanReview: true, unlockAuthorized: true },
     );
 
     expect(outcome).toEqual({

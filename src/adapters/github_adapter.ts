@@ -407,12 +407,15 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
         } catch (retryError) {
           return this.handleWriteFailure(retryError);
         }
-        // Only clear blocking state after the substitute review is published, so a failed
-        // fallback never leaves the PR approved without any bot review (fail-closed).
-        const dismissedReviews = await this.dismissBotChangesRequestedReviews(
-          pr,
-          BLOCKING_REVIEW_DISMISS_MESSAGE,
-        );
+        // Only clear blocking state after the substitute review is published and only when
+        // the orchestrator explicitly authorized unlock (fail-closed).
+        const dismissedReviews =
+          options?.unlockAuthorized === true
+            ? await this.dismissBotChangesRequestedReviews(
+                pr,
+                BLOCKING_REVIEW_DISMISS_MESSAGE,
+              )
+            : 0;
         return {
           posted: true,
           degraded: true,

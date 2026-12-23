@@ -644,6 +644,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       context.headSha,
       config.postCleanReview && unlockMode !== 'dismissed' && !unresolvedDeveloperReply,
       unlockMode === 'approved',
+      unlockMode === 'approved',
     );
     const unlockResult = await applyBlockingUnlock(
       deps,
@@ -873,6 +874,7 @@ async function publishToProvider(
   headSha: string,
   postCleanReview: boolean,
   forceCleanReview: boolean,
+  unlockAuthorized: boolean,
 ): Promise<{
   posted: boolean;
   degraded: boolean;
@@ -896,6 +898,7 @@ async function publishToProvider(
       const outcome = await provider.publishReview(prRef, plan, {
         cleanReview: allowCleanReview && !plan.hasChanges,
         commitId: headSha,
+        ...(unlockAuthorized ? { unlockAuthorized: true } : {}),
       });
       posted = outcome.posted;
       degraded = outcome.degraded;

@@ -845,7 +845,7 @@ describe('runAction', () => {
     expect(git.publishReview).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ decision: 'APPROVE' }),
-      { cleanReview: true, commitId: 'b'.repeat(40) },
+      { cleanReview: true, commitId: 'b'.repeat(40), unlockAuthorized: true },
     );
     expect(git.dismissReview).not.toHaveBeenCalled();
     expect(outputs['review-decision']).toBe('APPROVED');
@@ -912,7 +912,7 @@ describe('runAction', () => {
     expect(git.publishReview).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ decision: 'APPROVE' }),
-      { cleanReview: true, commitId: 'b'.repeat(40) },
+      { cleanReview: true, commitId: 'b'.repeat(40), unlockAuthorized: true },
     );
   });
 
