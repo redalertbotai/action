@@ -184,6 +184,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const postCleanReview = opt('post-clean-review');
   const minSeverityToBlock = opt('min-severity-to-block');
   const autoApproveWhenClean = opt('auto-approve-when-clean');
+  const unlockMode = opt('unlock-mode');
   const botLogin = opt('bot-login');
   const language = opt('language');
   const includeReadme = opt('include-readme');
@@ -213,6 +214,7 @@ function readRawInputs(deps: ActionDeps): RawInputs {
     ...(postCleanReview !== undefined ? { postCleanReview } : {}),
     ...(minSeverityToBlock !== undefined ? { minSeverityToBlock } : {}),
     ...(autoApproveWhenClean !== undefined ? { autoApproveWhenClean } : {}),
+    ...(unlockMode !== undefined ? { unlockMode } : {}),
     ...(botLogin !== undefined ? { botLogin } : {}),
     ...(language !== undefined ? { language } : {}),
     ...(includeReadme !== undefined ? { includeReadme } : {}),
@@ -521,24 +523,41 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     }
 
     const highest = analysis.highestSeverity;
-    const fails = shouldFail(highest, config.failOn);
     const findings = analysis.findings;
-    const blockingFindingsCount = countBlockingFindings(findings, config.minSeverityToBlock);
+    // Web-configured policy returned by the API is the single source of truth; local inputs are
+    // only a fallback. `min-severity-to-block` wins over `fail-on` when explicitly supplied.
+    const effectiveMinSeverityToBlock: FailOn =
+      analysis.minSeverityToBlock ??
+      (config.minSeverityToBlockExplicit === true ? config.minSeverityToBlock : config.failOn);
+    const usePolicyBlockingCount =
+      analysis.minSeverityToBlock === undefined && analysis.blockingFindingsCount !== undefined;
+    const blockingFindingsCount = usePolicyBlockingCount
+      ? (analysis.blockingFindingsCount ?? 0)
+      : countBlockingFindings(findings, effectiveMinSeverityToBlock);
+    const fails = usePolicyBlockingCount
+      ? blockingFindingsCount > 0
+      : shouldFail(highest, effectiveMinSeverityToBlock);
     const unresolvedDeveloperReply = existingThreads.some(
       (thread) =>
         !thread.resolved &&
         thread.developerReply !== undefined &&
         thread.developerReply.trim().length > 0,
     );
-    const plannedReview = planReview({
+    const plannedReviewBase = planReview({
       findings,
       existingThreads,
       files: res.files,
       maxInlineComments: config.maxInlineComments,
       autoResolve: config.autoResolve && !unresolvedDeveloperReply,
-      failOn: config.failOn,
+      failOn: usePolicyBlockingCount ? 'none' : effectiveMinSeverityToBlock,
       headSha: context.headSha,
     });
+    const plannedReview =
+      usePolicyBlockingCount &&
+      blockingFindingsCount > 0 &&
+      plannedReviewBase.decision !== 'REQUEST_CHANGES'
+        ? { ...plannedReviewBase, decision: 'REQUEST_CHANGES' as const }
+        : plannedReviewBase;
     const activeBlockingReview = await readActiveBlockingReview(
       deps,
       redactor,
@@ -558,10 +577,11 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         ),
       );
     }
+    const wantsApproval = config.unlockMode === 'approved';
     const unlockMode: 'approved' | 'dismissed' | undefined =
-      canUnlock && config.autoApproveWhenClean && (activeBlockingReview !== undefined || !supportsInspection)
+      canUnlock && wantsApproval && (activeBlockingReview !== undefined || !supportsInspection)
         ? 'approved'
-        : canUnlock && !config.autoApproveWhenClean && activeBlockingReview !== undefined
+        : canUnlock && !wantsApproval && activeBlockingReview !== undefined
           ? 'dismissed'
           : undefined;
     const reviewWithoutApproval =

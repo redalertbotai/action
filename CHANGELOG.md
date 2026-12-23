@@ -13,9 +13,14 @@ All notable changes to this project are documented in this file. The format foll
 - `POST /v1/analyses/pr?forceReanalyze=true` for re-request and thread events; GraphQL
   `existingThreads[]` now carries `status` (`RESOLVED`/`UNRESOLVED`) and the sanitized latest
   `developerReply` (up to 4000 chars).
-- `min-severity-to-block`, `auto-approve-when-clean` and `bot-login` inputs; when no blocking
-  findings remain and the bot has an active `CHANGES_REQUESTED` review, the action submits an
-  `APPROVE` review or dismisses the previous bot review and records the unlock in the summary.
+- `min-severity-to-block`, `auto-approve-when-clean`, `unlock-mode` and `bot-login` inputs; when
+  no blocking findings remain and the bot has an active `CHANGES_REQUESTED` review, the action
+  submits an `APPROVE` review (including when non-blocking `LOW` findings are still published) or
+  dismisses the previous bot review and records the unlock in the summary.
+- Blocking policy now prefers the Web API threshold (`policy.minSeverityToBlock` /
+  `minSeverityToBlock`, or a blocking count) and unifies review decision, exit code and unlock over
+  that single threshold; informational findings below it are still published while
+  `CHANGES_REQUESTED` is cleared by `unlock-mode: approved`/`dismiss`.
 - Hardened guards: `review_requested`, thread markers and blocking-review discovery require the
   configured `bot-login` (matching reviewer/comment/review author), skipped events no longer
   emit `APPROVED` outputs, and automatic unlock is withheld while an unresolved thread carries a

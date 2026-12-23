@@ -53,6 +53,7 @@ describe('parseConfig defaults', () => {
       postCleanReview: false,
       minSeverityToBlock: 'high',
       autoApproveWhenClean: false,
+      unlockMode: 'dismiss',
       includeReadme: true,
       language: 'auto',
     });
@@ -160,6 +161,7 @@ describe('min-severity-to-block and auto-approve-when-clean', () => {
       botLogin: ' red-alert-bot[bot] ',
     });
     expect(config.minSeverityToBlock).toBe('medium');
+    expect(config.minSeverityToBlockExplicit).toBe(true);
     expect(config.autoApproveWhenClean).toBe(true);
     expect(config.botLogin).toBe('red-alert-bot[bot]');
   });
@@ -179,6 +181,24 @@ describe('min-severity-to-block and auto-approve-when-clean', () => {
     );
     expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
     expect(error.message).toContain('auto-approve-when-clean');
+  });
+
+  it('derives unlock-mode from auto-approve-when-clean and honors an explicit override', () => {
+    expect(parseConfig({ ...BASE, autoApproveWhenClean: 'true' }).unlockMode).toBe('approved');
+    expect(parseConfig({ ...BASE, autoApproveWhenClean: 'false' }).unlockMode).toBe('dismiss');
+    expect(
+      parseConfig({ ...BASE, unlockMode: ' APPROVED ', autoApproveWhenClean: 'false' }).unlockMode,
+    ).toBe('approved');
+    expect(
+      parseConfig({ ...BASE, unlockMode: 'dismiss', autoApproveWhenClean: 'true' }).unlockMode,
+    ).toBe('dismiss');
+  });
+
+  it('rejects an unknown unlock-mode value without echoing it', () => {
+    const error = errorOf(() => parseConfig({ ...BASE, unlockMode: 'secret-mode' }));
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('unlock-mode');
+    expectNoLeak(error, ['secret-mode']);
   });
 });
 

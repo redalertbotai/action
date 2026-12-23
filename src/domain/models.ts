@@ -9,6 +9,9 @@ export type Severity = 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 /** Threshold accepted by the `fail-on` input. */
 export type FailOn = 'critical' | 'high' | 'medium' | 'low' | 'none';
 
+/** How an active `CHANGES_REQUESTED` review is cleared after blocking findings drop to zero. */
+export type UnlockMode = 'approved' | 'dismiss';
+
 /** Ordinal rank of each severity: `NONE=0 < LOW=1 < MEDIUM=2 < HIGH=3 < CRITICAL=4`. */
 const SEVERITY_RANK: Readonly<Record<Severity, number>> = {
   NONE: 0,
@@ -206,8 +209,12 @@ export interface ActionConfig {
   readonly postCleanReview: boolean;
   /** Lowest finding severity that blocks a pull/merge request. `none` disables blocking. */
   readonly minSeverityToBlock: FailOn;
+  /** Set when `min-severity-to-block` was explicitly supplied by the caller. */
+  readonly minSeverityToBlockExplicit?: boolean;
   /** Submit an APPROVE review (instead of dismissing) when blocking findings are cleared. */
   readonly autoApproveWhenClean: boolean;
+  /** Effective unlock action: explicit `unlock-mode`, or derived from `auto-approve-when-clean`. */
+  readonly unlockMode: UnlockMode;
   /** Optional GitHub login of the bot/app actor that owns this Action. */
   readonly botLogin?: string;
   /** Whether the root README.md may be appended to relatedContext when budget allows. */
@@ -297,6 +304,18 @@ export interface FindingsCounts {
   readonly low: number;
   readonly suppressed: number;
   readonly acknowledged: number;
+  /** Optional blocking count supplied by the API policy. */
+  readonly blocking?: number | null;
+  readonly blockingCount?: number | null;
+}
+
+/** Policy fields returned by the analysis API (Web-configured policy). */
+export interface AnalysisPolicy {
+  readonly minSeverityToBlock?: string | null;
+  readonly min_severity_to_block?: string | null;
+  readonly blockingFindingsCount?: number | null;
+  readonly blockingCount?: number | null;
+  readonly blocking_findings_count?: number | null;
 }
 
 /** One detailed finding returned in `items[]` by the analysis API. */
@@ -323,6 +342,13 @@ export interface AnalysisResponse {
   readonly items?: readonly AnalysisFinding[] | null;
   /** Legacy field; current API derives severity from `items`/`findings`. */
   readonly highestSeverity?: Severity;
+  /** Effective Web policy returned with the analysis result. */
+  readonly policy?: AnalysisPolicy | null;
+  readonly minSeverityToBlock?: string | null;
+  readonly min_severity_to_block?: string | null;
+  readonly blockingFindingsCount?: number | null;
+  readonly blockingCount?: number | null;
+  readonly blocking_count?: number | null;
   readonly errorCode?: string | null;
   readonly durationMs?: number | null;
   readonly createdAt?: string | null;

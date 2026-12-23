@@ -117,8 +117,9 @@ so the merge request base commit is available.
 | `max-inline-comments` | no | `25` | Maximum inline review comments published per run (positive integer). |
 | `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`). |
 | `post-clean-review` | no | `false` | Post a single clean review when the analysis reports no findings (`true` or `false`). |
-| `min-severity-to-block` | no | `high` | Lowest open-finding severity that blocks the PR: `critical`, `high`, `medium`, `low` or `none`. |
-| `auto-approve-when-clean` | no | `false` | When no blocking findings remain and the bot has an active `CHANGES_REQUESTED` review, submit an `APPROVE` review (`true`) or dismiss the previous bot review (`false`). |
+| `min-severity-to-block` | no | `high` | Fallback minimum blocking severity when the API returns no Web policy: `critical`, `high`, `medium`, `low` or `none`. |
+| `auto-approve-when-clean` | no | `false` | Backward-compatible boolean alias for `unlock-mode` (`true` -> `approved`, `false` -> `dismiss`). |
+| `unlock-mode` | no | derived | How to clear an active `CHANGES_REQUESTED` review when no blocking findings remain: `approved` or `dismiss`. Empty derives from `auto-approve-when-clean`. |
 | `bot-login` | no | `''` | Bot/app login required for the `review_requested` guard, thread-marker trust, and `CHANGES_REQUESTED` unlock/dismiss; when empty those guards fail closed. |
 
 `max-diff-chars` defaults to **200,000**, and `max-context-chars`/`max-context-items` default to
