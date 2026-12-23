@@ -86,6 +86,9 @@ export interface GitHubClient {
 const MAX_SUMMARY_CHARS = 200;
 /** Maximum characters kept from a developer reply. */
 const MAX_REPLY_CHARS = 4_000;
+/** Message used when clearing blocking reviews after an APPROVE rejection. */
+const BLOCKING_REVIEW_DISMISS_MESSAGE =
+  'Blocking findings were resolved or contested; clearing the previous CHANGES_REQUESTED review.';
 
 const REVIEW_THREADS_QUERY = `
 query ($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
@@ -397,14 +400,28 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
       return { posted: true, degraded: false };
     } catch (error) {
       const status = statusOf(error);
-      if (plan.decision === 'APPROVE' && (status === 422 || status === 403)) {
-        this.logger.warn('APPROVE is not allowed for this token; retrying review as COMMENT.');
+      if (plan.decision === 'APPROVE' && status === 422) {
+        this.logger.warn('APPROVE is not allowed for this token; publishing fallback COMMENT first.');
         try {
           await this.createReview(pr, 'COMMENT', body, comments);
-          return { posted: true, degraded: true, reason: 'not-allowed-approve' };
         } catch (retryError) {
           return this.handleWriteFailure(retryError);
         }
+        // Only clear blocking state after the substitute review is published and only when
+        // the orchestrator explicitly authorized unlock (fail-closed).
+        const dismissedReviews =
+          options?.unlockAuthorized === true
+            ? await this.dismissBotChangesRequestedReviews(
+                pr,
+                BLOCKING_REVIEW_DISMISS_MESSAGE,
+              )
+            : 0;
+        return {
+          posted: true,
+          degraded: true,
+          reason: 'not-allowed-approve',
+          ...(dismissedReviews > 0 ? { dismissedReviews } : {}),
+        };
       }
       return this.handleWriteFailure(error);
     }
@@ -537,6 +554,51 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
       }
       throw error;
     }
+  }
+
+  /** Dismisses every active bot-authored CHANGES_REQUESTED review on the pull request. */
+  private async dismissBotChangesRequestedReviews(pr: PrRef, message: string): Promise<number> {
+    const pulls = this.client.rest.pulls;
+    if (typeof pulls.dismissReview !== 'function') {
+      return 0;
+    }
+    let reviews: readonly RestReview[];
+    try {
+      reviews = await this.client.paginate<RestReview>(
+        'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews',
+        { owner: pr.owner, repo: pr.repo, pull_number: pr.number, per_page: 100 },
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Could not list reviews for dismissal (status ${statusOf(error) ?? 'unknown'}).`,
+      );
+      return 0;
+    }
+    let dismissed = 0;
+    for (const review of reviews) {
+      if (
+        typeof review.id !== 'number' ||
+        review.state !== 'CHANGES_REQUESTED' ||
+        !this.isOwnBotReview(review)
+      ) {
+        continue;
+      }
+      try {
+        await pulls.dismissReview({
+          owner: pr.owner,
+          repo: pr.repo,
+          pull_number: pr.number,
+          review_id: review.id,
+          message,
+        });
+        dismissed += 1;
+      } catch (error) {
+        this.logger.warn(
+          `Could not dismiss bot review ${String(review.id)} (status ${statusOf(error) ?? 'unknown'}).`,
+        );
+      }
+    }
+    return dismissed;
   }
 
   /** Finds the latest bot review carrying the consolidated summary marker (or legacy header). */

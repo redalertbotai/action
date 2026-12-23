@@ -845,7 +845,7 @@ describe('runAction', () => {
     expect(git.publishReview).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ decision: 'APPROVE' }),
-      { cleanReview: true, commitId: 'b'.repeat(40) },
+      { cleanReview: true, commitId: 'b'.repeat(40), unlockAuthorized: true },
     );
     expect(git.dismissReview).not.toHaveBeenCalled();
     expect(outputs['review-decision']).toBe('APPROVED');
@@ -912,7 +912,7 @@ describe('runAction', () => {
     expect(git.publishReview).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ decision: 'APPROVE' }),
-      { cleanReview: true, commitId: 'b'.repeat(40) },
+      { cleanReview: true, commitId: 'b'.repeat(40), unlockAuthorized: true },
     );
   });
 
@@ -1069,6 +1069,32 @@ describe('runAction', () => {
       expect.anything(),
     );
     expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+  });
+
+  it('records a dismissed unlock when the provider already cleared reviews after APPROVE rejection', async () => {
+    const git = makeGitProvider({
+      activeBlockingReview: { reviewId: 99 },
+      publishOutcome: {
+        posted: true,
+        degraded: true,
+        reason: 'not-allowed-approve',
+        dismissedReviews: 2,
+      },
+    });
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-approve-fallback', status: 'COMPLETED', findings: [] },
+      getInput: (name) =>
+        name === 'auto-approve-when-clean' ? 'true' : (INPUTS[name] ?? ''),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(git.publishReview).toHaveBeenCalledTimes(1);
+    expect(git.dismissReview).not.toHaveBeenCalled();
+    expect(summaries[0]).toContain('Blocking review unlocked');
+    expect(summaries[0]).toContain('dismissed the previous bot review');
   });
 
   it('dismisses the previous bot review when auto-approve-when-clean is disabled', async () => {

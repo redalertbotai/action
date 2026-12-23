@@ -25,6 +25,8 @@ export interface PublishOptions {
   readonly cleanReview?: boolean;
   /** Head commit SHA, required to attach new inline comments to an existing review. */
   readonly commitId?: string;
+  /** Explicitly authorizes clearing active bot `CHANGES_REQUESTED` reviews when APPROVE fails. */
+  readonly unlockAuthorized?: boolean;
 }
 
 /** Port used by the orchestrator to read and publish review state. */
