@@ -14,6 +14,11 @@ export interface PrRef {
 /** Result of resolving a thread: closed natively, answered with a marker reply, or nothing possible. */
 export type ResolveOutcome = 'resolved' | 'replied' | 'skipped';
 
+/** Active bot review that currently blocks the pull request with `CHANGES_REQUESTED`. */
+export interface ActiveBlockingReview {
+  readonly reviewId: number;
+}
+
 /** Options for a review publication. */
 export interface PublishOptions {
   /** Allow a review with no findings when `post-clean-review` is enabled. */
@@ -32,6 +37,10 @@ export interface GitProviderAdapter {
   resolveThread(pr: PrRef, thread: ExistingThread, headSha: string): Promise<ResolveOutcome>;
   /** Updates the provider summary block (review body on GitHub, note on GitLab). */
   upsertSummary(pr: PrRef, body: string): Promise<void>;
+  /** Returns the bot review currently in `CHANGES_REQUESTED`, when the provider supports it. */
+  readActiveChangesRequestedReview?(pr: PrRef): Promise<ActiveBlockingReview | undefined>;
+  /** Dismisses a previous bot review with a message, when the provider supports it. */
+  dismissReview?(pr: PrRef, reviewId: number, message: string): Promise<PublishOutcome>;
   /** `true` when the summary is rendered inside the main review instead of a separate comment. */
   readonly summaryInReview?: boolean;
   /** `false` once a write has been refused with 403 (e.g. read-only fork token). */

@@ -95,7 +95,12 @@ export interface ReviewPlan {
 export interface PublishOutcome {
   readonly posted: boolean;
   readonly degraded: boolean;
-  readonly reason?: 'forbidden' | 'not-allowed-approve' | 'not-allowed-resolve' | 'position-rejected';
+  readonly reason?:
+    | 'forbidden'
+    | 'not-allowed-approve'
+    | 'not-allowed-resolve'
+    | 'not-allowed-dismiss'
+    | 'position-rejected';
 }
 
 /**
@@ -199,6 +204,12 @@ export interface ActionConfig {
   readonly maxInlineComments: number;
   readonly autoResolve: boolean;
   readonly postCleanReview: boolean;
+  /** Lowest finding severity that blocks a pull/merge request. `none` disables blocking. */
+  readonly minSeverityToBlock: FailOn;
+  /** Submit an APPROVE review (instead of dismissing) when blocking findings are cleared. */
+  readonly autoApproveWhenClean: boolean;
+  /** Optional GitHub login of the bot/app actor that owns this Action. */
+  readonly botLogin?: string;
   /** Whether the root README.md may be appended to relatedContext when budget allows. */
   readonly includeReadme: boolean;
   /** Analysis language: `auto` or a BCP-47 tag such as `pt-BR`, `en` or `es`. */

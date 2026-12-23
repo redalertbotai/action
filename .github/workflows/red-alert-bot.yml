@@ -1,6 +1,7 @@
 name: Red Alert Bot review
 on:
   pull_request:
+    types: [opened, synchronize, reopened, review_requested]
 
 permissions:
   contents: read
@@ -8,6 +9,9 @@ permissions:
 
 jobs:
   review:
+    if: >
+      github.event.action != 'review_requested' ||
+      (vars.REDALERT_BOT_LOGIN != '' && github.event.requested_reviewer.login == vars.REDALERT_BOT_LOGIN)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,3 +22,4 @@ jobs:
           saas-api-key: ${{ secrets.RED_ALERT_BOT_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           post-clean-review: true
+          bot-login: ${{ vars.REDALERT_BOT_LOGIN }}

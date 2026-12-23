@@ -18,11 +18,6 @@ export interface ResolvedContext {
   readonly description?: string;
 }
 
-/** Minimal GitHub event shape read from the already-parsed payload. */
-interface GitHubEventPayload extends PullRequestEventPayload {
-  number?: number | undefined;
-}
-
 const PROVIDER_INPUT_EXPLICIT: readonly GitProviderName[] = ['github', 'gitlab'];
 const POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
 
@@ -66,12 +61,12 @@ function cleanSha(value: string | undefined): string | undefined {
 }
 
 function resolveGitHub(env: ActionEnv, payload: unknown): ResolvedContext {
-  const event = (payload ?? {}) as GitHubEventPayload;
+  const event = (payload ?? {}) as PullRequestEventPayload;
   const { owner, repo } = splitSlug(env.GITHUB_REPOSITORY);
   if (owner.includes('/')) {
     throw new ActionError(ActionErrorCode.VALIDATION, 'GITHUB_REPOSITORY must be in owner/repo form.');
   }
-  const prNumber = event.number;
+  const prNumber = event.number ?? event.pull_request?.number;
   if (typeof prNumber !== 'number' || !Number.isSafeInteger(prNumber) || prNumber <= 0) {
     throw new ActionError(ActionErrorCode.VALIDATION, 'Pull request number is missing or invalid.');
   }

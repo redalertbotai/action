@@ -133,6 +133,18 @@ describe('ApiClient.analyze', () => {
     expect((calls[1]?.init.headers as Record<string, string>)['X-Request-Id']).toBe('req-123');
   });
 
+  it('appends forceReanalyze=true to the submission URL only when requested', async () => {
+    const { clock } = makeVirtualClock();
+    const { fetch, calls } = makeFetch([
+      json(200, { analysisUuid: 'uuid-force', status: 'COMPLETED', findings: [] }),
+    ]);
+    const client = makeClient(fetch, clock);
+
+    await client.analyze(request, { forceReanalyze: true });
+
+    expect(calls[0]?.url).toBe('https://api.redalertbot.ai/v1/analyses/pr?forceReanalyze=true');
+  });
+
   it('maps current API items[] and treats only OPEN findings as active', async () => {
     const { clock } = makeVirtualClock();
     const { fetch } = makeFetch([
