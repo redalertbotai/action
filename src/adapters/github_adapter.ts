@@ -400,23 +400,25 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
       return { posted: true, degraded: false };
     } catch (error) {
       const status = statusOf(error);
-      if (plan.decision === 'APPROVE' && (status === 422 || status === 403)) {
-        this.logger.warn('APPROVE is not allowed for this token; clearing blocking reviews and retrying as COMMENT.');
+      if (plan.decision === 'APPROVE' && status === 422) {
+        this.logger.warn('APPROVE is not allowed for this token; publishing fallback COMMENT first.');
+        try {
+          await this.createReview(pr, 'COMMENT', body, comments);
+        } catch (retryError) {
+          return this.handleWriteFailure(retryError);
+        }
+        // Only clear blocking state after the substitute review is published, so a failed
+        // fallback never leaves the PR approved without any bot review (fail-closed).
         const dismissedReviews = await this.dismissBotChangesRequestedReviews(
           pr,
           BLOCKING_REVIEW_DISMISS_MESSAGE,
         );
-        try {
-          await this.createReview(pr, 'COMMENT', body, comments);
-          return {
-            posted: true,
-            degraded: true,
-            reason: 'not-allowed-approve',
-            ...(dismissedReviews > 0 ? { dismissedReviews } : {}),
-          };
-        } catch (retryError) {
-          return this.handleWriteFailure(retryError);
-        }
+        return {
+          posted: true,
+          degraded: true,
+          reason: 'not-allowed-approve',
+          ...(dismissedReviews > 0 ? { dismissedReviews } : {}),
+        };
       }
       return this.handleWriteFailure(error);
     }

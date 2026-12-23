@@ -564,7 +564,63 @@ describe('GitHubProviderAdapter.publishReview', () => {
     expect(m.createReview).toHaveBeenCalledTimes(2);
     expect(m.createReview.mock.calls[0]?.[0]).toMatchObject({ event: 'APPROVE' });
     expect(m.createReview.mock.calls[1]?.[0]).toMatchObject({ event: 'COMMENT' });
+    expect(m.createReview.mock.invocationCallOrder[1]).toBeLessThan(
+      m.dismissReview.mock.invocationCallOrder[0] ?? Number.MAX_SAFE_INTEGER,
+    );
     expect(adapter.canWrite).toBe(true);
+  });
+
+  it('does not dismiss blocking reviews when the fallback COMMENT publication fails', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValue([
+      {
+        id: 77,
+        body: SUMMARY_BODY,
+        state: 'CHANGES_REQUESTED',
+        user: { login: BOT_LOGIN },
+      },
+    ]);
+    m.createReview
+      .mockRejectedValueOnce(
+        Object.assign(new Error('cannot approve its own pull request'), { status: 422 }),
+      )
+      .mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const outcome = await adapter.publishReview(
+      PR,
+      emptyPlan({ decision: 'APPROVE', hasChanges: true }),
+      { cleanReview: true },
+    );
+
+    expect(outcome).toEqual({ posted: false, degraded: true, reason: 'forbidden' });
+    expect(m.dismissReview).not.toHaveBeenCalled();
+    expect(adapter.canWrite).toBe(false);
+  });
+
+  it('does not dismiss or retry when APPROVE fails with 403 (write permission missing)', async () => {
+    const m = makeClient();
+    m.createReview.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const outcome = await adapter.publishReview(
+      PR,
+      emptyPlan({ decision: 'APPROVE', hasChanges: true }),
+      { cleanReview: true },
+    );
+
+    expect(outcome).toEqual({ posted: false, degraded: true, reason: 'forbidden' });
+    expect(m.dismissReview).not.toHaveBeenCalled();
+    expect(m.createReview).toHaveBeenCalledTimes(1);
+    expect(adapter.canWrite).toBe(false);
   });
 
   it('dismisses all active bot CHANGES_REQUESTED reviews and posts COMMENT when APPROVE fails with 422', async () => {
@@ -633,7 +689,63 @@ describe('GitHubProviderAdapter.publishReview', () => {
     expect(m.createReview).toHaveBeenCalledTimes(2);
     expect(m.createReview.mock.calls[0]?.[0]).toMatchObject({ event: 'APPROVE' });
     expect(m.createReview.mock.calls[1]?.[0]).toMatchObject({ event: 'COMMENT' });
+    expect(m.createReview.mock.invocationCallOrder[1]).toBeLessThan(
+      m.dismissReview.mock.invocationCallOrder[0] ?? Number.MAX_SAFE_INTEGER,
+    );
     expect(adapter.canWrite).toBe(true);
+  });
+
+  it('does not dismiss blocking reviews when the fallback COMMENT publication fails', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValue([
+      {
+        id: 77,
+        body: SUMMARY_BODY,
+        state: 'CHANGES_REQUESTED',
+        user: { login: BOT_LOGIN },
+      },
+    ]);
+    m.createReview
+      .mockRejectedValueOnce(
+        Object.assign(new Error('cannot approve its own pull request'), { status: 422 }),
+      )
+      .mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const outcome = await adapter.publishReview(
+      PR,
+      emptyPlan({ decision: 'APPROVE', hasChanges: true }),
+      { cleanReview: true },
+    );
+
+    expect(outcome).toEqual({ posted: false, degraded: true, reason: 'forbidden' });
+    expect(m.dismissReview).not.toHaveBeenCalled();
+    expect(adapter.canWrite).toBe(false);
+  });
+
+  it('does not dismiss or retry when APPROVE fails with 403 (write permission missing)', async () => {
+    const m = makeClient();
+    m.createReview.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const outcome = await adapter.publishReview(
+      PR,
+      emptyPlan({ decision: 'APPROVE', hasChanges: true }),
+      { cleanReview: true },
+    );
+
+    expect(outcome).toEqual({ posted: false, degraded: true, reason: 'forbidden' });
+    expect(m.dismissReview).not.toHaveBeenCalled();
+    expect(m.createReview).toHaveBeenCalledTimes(1);
+    expect(adapter.canWrite).toBe(false);
   });
 
   it('degrades on 403 and disables further writes', async () => {
