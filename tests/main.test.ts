@@ -860,19 +860,73 @@ describe('runAction', () => {
     );
   });
 
-  it('does not convert a REQUEST_CHANGES plan into APPROVE when fail-on still requires changes', async () => {
+  it.each([
+    ['approved', true],
+    ['dismiss', false],
+  ] as const)(
+    'publishes a non-blocking LOW finding and clears CHANGES_REQUESTED with unlock-mode %s',
+    async (mode, expectApprove) => {
+      const lowFinding = {
+        fingerprint: 'fp-low-info',
+        severity: 'LOW',
+        file: 'src/app.ts',
+        line: 2,
+        title: 'Informational fallback',
+        active: true,
+      };
+      const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
+      const { deps, summaries } = makeDeps({
+        gitProvider: git.provider,
+        fetchBody: {
+          analysisUuid: `uuid-low-${mode}`,
+          status: 'COMPLETED',
+          findings: [lowFinding],
+          policy: { minSeverityToBlock: 'high' },
+        },
+        getInput: (name) => {
+          if (name === 'fail-on') return 'low';
+          if (name === 'min-severity-to-block') return 'low';
+          if (name === 'unlock-mode') return mode;
+          return INPUTS[name] ?? '';
+        },
+      });
+
+      const outcome = await runAction(deps);
+
+      expect(outcome).toMatchObject({ kind: 'completed', failed: false, highestSeverity: 'LOW' });
+      expect(git.publishReview).toHaveBeenCalledTimes(1);
+      const plan = git.publishReview.mock.calls[0]?.[1] as ReviewPlan;
+      expect(plan.inlineComments).toHaveLength(1);
+      expect(plan.inlineComments[0]?.fingerprint).toBe('fp-low-info');
+      if (expectApprove) {
+        expect(plan.decision).toBe('APPROVE');
+        expect(git.dismissReview).not.toHaveBeenCalled();
+      } else {
+        expect(plan.decision).toBe('COMMENT');
+        expect(git.dismissReview).toHaveBeenCalledWith(
+          expect.anything(),
+          99,
+          expect.stringContaining('resolved or contested'),
+        );
+      }
+      expect(summaries[0]).toContain('Blocking review unlocked');
+    },
+  );
+
+  it('lets the API minSeverityToBlock policy prevail over local thresholds', async () => {
     const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
-    const { deps, outputs } = makeDeps({
+    const { deps, outputs, summaries } = makeDeps({
       gitProvider: git.provider,
       fetchBody: {
-        analysisUuid: 'uuid-request-changes',
+        analysisUuid: 'uuid-policy-high',
         status: 'COMPLETED',
         findings: [HIGH_FINDING],
+        policy: { minSeverityToBlock: 'high' },
       },
       getInput: (name) => {
         if (name === 'auto-approve-when-clean') return 'true';
         if (name === 'min-severity-to-block') return 'critical';
-        if (name === 'fail-on') return 'high';
+        if (name === 'fail-on') return 'critical';
         return INPUTS[name] ?? '';
       },
     });
@@ -880,6 +934,42 @@ describe('runAction', () => {
     const outcome = await runAction(deps);
 
     expect(outcome).toMatchObject({ kind: 'completed', failed: true, highestSeverity: 'HIGH' });
+    expect(git.dismissReview).not.toHaveBeenCalled();
+    expect(git.publishReview).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ decision: 'REQUEST_CHANGES' }),
+      expect.anything(),
+    );
+    expect(git.publishReview).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ decision: 'APPROVE' }),
+      expect.anything(),
+    );
+    expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+    expect(summaries[0]).not.toContain('Blocking review unlocked');
+  });
+
+  it('honors the API blocking count when the response omits a severity threshold', async () => {
+    const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
+    const { deps, outputs } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: {
+        analysisUuid: 'uuid-policy-count',
+        status: 'COMPLETED',
+        findings: [{ ...HIGH_FINDING, severity: 'LOW' }],
+        blockingFindingsCount: 1,
+      },
+      getInput: (name) => {
+        if (name === 'auto-approve-when-clean') return 'true';
+        if (name === 'fail-on') return 'low';
+        if (name === 'min-severity-to-block') return 'low';
+        return INPUTS[name] ?? '';
+      },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true, highestSeverity: 'LOW' });
     expect(git.dismissReview).not.toHaveBeenCalled();
     expect(git.publishReview).not.toHaveBeenCalledWith(
       expect.anything(),

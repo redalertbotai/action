@@ -33,7 +33,7 @@ inputs:
     required: false
     default: 'private-token'
   fail-on:
-    description: 'Lowest finding severity that fails the step: critical, high, medium, low or none.'
+    description: 'Fallback blocking severity when the API returns no policy and min-severity-to-block is not explicitly set: critical, high, medium, low or none.'
     required: false
     default: 'high'
   api-url:
@@ -85,13 +85,17 @@ inputs:
     required: false
     default: 'false'
   min-severity-to-block:
-    description: 'Lowest open-finding severity that blocks the pull request: critical, high, medium, low or none. An active CHANGES_REQUESTED review is cleared when no open finding reaches this threshold.'
+    description: 'Fallback minimum severity that blocks the pull request: critical, high, medium, low or none. The Web policy returned by the analysis API (policy.minSeverityToBlock/minSeverityToBlock) takes precedence; the same threshold drives review decision, exit code, and unlock.'
     required: false
     default: 'high'
   auto-approve-when-clean:
-    description: 'When no blocking findings remain and the bot has an active CHANGES_REQUESTED review: submit an APPROVE review (true) or dismiss the previous bot review (false).'
+    description: 'Backward-compatible boolean alias for unlock-mode: true -> approved, false -> dismiss. Ignored when unlock-mode is set.'
     required: false
     default: 'false'
+  unlock-mode:
+    description: 'How to clear an active CHANGES_REQUESTED review when no blocking findings remain: approved (submit an APPROVE review, even with non-blocking findings) or dismiss (dismiss the previous bot review). Empty derives from auto-approve-when-clean.'
+    required: false
+    default: ''
   bot-login:
     description: 'GitHub login of the bot/app actor that owns this Action. Required to accept review_requested, trust Red Alert thread markers, and clear CHANGES_REQUESTED reviews; when empty those guards fail closed.'
     required: false

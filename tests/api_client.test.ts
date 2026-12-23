@@ -226,6 +226,60 @@ describe('ApiClient.analyze', () => {
     expect(result.highestSeverity).toBe('HIGH');
   });
 
+  it('extracts the Web blocking policy from policy/top-level fields and blocking counts', async () => {
+    const { clock } = makeVirtualClock();
+    const { fetch } = makeFetch([
+      json(200, {
+        analysisUuid: 'uuid-policy',
+        status: 'COMPLETED',
+        resultAvailable: true,
+        items: [],
+        policy: { minSeverityToBlock: 'HIGH' },
+      }),
+    ]);
+    const client = makeClient(fetch, clock);
+    const withPolicy = await client.analyze(request);
+    expect(withPolicy.minSeverityToBlock).toBe('high');
+    expect(withPolicy).not.toHaveProperty('blockingFindingsCount');
+
+    const topLevelClock = makeVirtualClock();
+    const topLevelFetch = makeFetch([
+      json(200, {
+        analysisUuid: 'uuid-policy-top',
+        status: 'COMPLETED',
+        resultAvailable: true,
+        items: [],
+        minSeverityToBlock: 'MEDIUM',
+        blockingFindingsCount: 0,
+      }),
+    ]);
+    const topLevel = await makeClient(topLevelFetch.fetch, topLevelClock.clock).analyze(request);
+    expect(topLevel.minSeverityToBlock).toBe('medium');
+    expect(topLevel.blockingFindingsCount).toBe(0);
+
+    const countClock = makeVirtualClock();
+    const countFetch = makeFetch([
+      json(200, {
+        analysisUuid: 'uuid-policy-count',
+        status: 'COMPLETED',
+        resultAvailable: true,
+        items: [],
+        findings: {
+          critical: 0,
+          high: 1,
+          medium: 0,
+          low: 0,
+          suppressed: 0,
+          acknowledged: 0,
+          blocking: 2,
+        },
+      }),
+    ]);
+    const withCount = await makeClient(countFetch.fetch, countClock.clock).analyze(request);
+    expect(withCount).not.toHaveProperty('minSeverityToBlock');
+    expect(withCount.blockingFindingsCount).toBe(2);
+  });
+
   it('rejects a COMPLETED response whose detailed result is no longer available', async () => {
     const { clock } = makeVirtualClock();
     const { fetch } = makeFetch([

@@ -8,10 +8,13 @@ import { ActionError, ActionErrorCode } from '../domain/errors';
 import {
   computeHighestSeverity,
   type AnalysisFinding,
+  type AnalysisPolicy,
   type AnalysisRequest,
   type AnalysisResponse,
   type AnalysisStatus,
+  type FailOn,
   type Finding,
+  type FindingsCounts,
   type Severity,
 } from '../domain/models';
 import { realClock, type Clock } from '../util/clock';
@@ -81,6 +84,70 @@ export interface AnalysisResult {
   readonly status: AnalysisStatus;
   readonly findings: readonly Finding[];
   readonly highestSeverity: Severity;
+  /** Web-configured minimum blocking severity returned by the API, when present. */
+  readonly minSeverityToBlock?: FailOn;
+  /** API-supplied blocking count, used when the response omits a severity threshold. */
+  readonly blockingFindingsCount?: number;
+}
+
+const FAIL_ON_VALUES: readonly FailOn[] = ['critical', 'high', 'medium', 'low', 'none'];
+
+function normalizePolicyThreshold(value: unknown): FailOn | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  return (FAIL_ON_VALUES as readonly string[]).includes(normalized)
+    ? (normalized as FailOn)
+    : undefined;
+}
+
+function policyThresholdOf(response: AnalysisResponse): FailOn | undefined {
+  const policy = response.policy;
+  const values: readonly unknown[] = [
+    policy?.minSeverityToBlock,
+    policy?.min_severity_to_block,
+    response.minSeverityToBlock,
+    response.min_severity_to_block,
+  ];
+  for (const value of values) {
+    const threshold = normalizePolicyThreshold(value);
+    if (threshold !== undefined) {
+      return threshold;
+    }
+  }
+  return undefined;
+}
+
+function normalizeBlockingCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function policyBlockingCountOf(response: AnalysisResponse): number | undefined {
+  const policy: AnalysisPolicy | null | undefined = response.policy;
+  const findings: FindingsCounts | undefined =
+    response.findings !== undefined && !Array.isArray(response.findings)
+      ? (response.findings as FindingsCounts)
+      : undefined;
+  const values: readonly unknown[] = [
+    policy?.blockingFindingsCount,
+    policy?.blockingCount,
+    policy?.blocking_findings_count,
+    response.blockingFindingsCount,
+    response.blockingCount,
+    response.blocking_count,
+    findings?.blocking,
+    findings?.blockingCount,
+  ];
+  for (const value of values) {
+    const count = normalizeBlockingCount(value);
+    if (count !== undefined) {
+      return count;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -308,11 +375,15 @@ export class ApiClient {
       );
     }
     const findings = toFindings(response);
+    const minSeverityToBlock = policyThresholdOf(response);
+    const blockingFindingsCount = policyBlockingCountOf(response);
     return {
       analysisUuid: response.analysisUuid,
       status: response.status,
       findings,
       highestSeverity: response.highestSeverity ?? computeHighestSeverity(findings),
+      ...(minSeverityToBlock !== undefined ? { minSeverityToBlock } : {}),
+      ...(blockingFindingsCount !== undefined ? { blockingFindingsCount } : {}),
     };
   }
 

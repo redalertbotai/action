@@ -10,6 +10,7 @@ import type {
   GitLabAuthMode,
   GitProviderName,
   LlmOverride,
+  UnlockMode,
 } from '../domain/models';
 
 /** Raw string inputs as read from the runner (`core.getInput`). Unset inputs arrive as `undefined` or `''`. */
@@ -39,6 +40,7 @@ export interface RawInputs {
   readonly postCleanReview?: string;
   readonly minSeverityToBlock?: string;
   readonly autoApproveWhenClean?: string;
+  readonly unlockMode?: string;
   readonly botLogin?: string;
   readonly language?: string;
   readonly includeReadme?: string;
@@ -55,6 +57,7 @@ const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;
 const DEFAULT_MIN_SEVERITY_TO_BLOCK: FailOn = 'high';
 const DEFAULT_AUTO_APPROVE_WHEN_CLEAN = false;
+const UNLOCK_MODE_VALUES: readonly UnlockMode[] = ['approved', 'dismiss'];
 const DEFAULT_INCLUDE_README = true;
 const DEFAULT_LANGUAGE = 'auto';
 const DEFAULT_GITLAB_URL = 'https://gitlab.com/api/v4';
@@ -119,6 +122,21 @@ function parseFailOn(value: string | undefined): FailOn {
     throw invalidInput(`fail-on must be one of: ${FAIL_ON_VALUES.join(', ')}`);
   }
   return normalized;
+}
+
+/** Parses `unlock-mode`, defaulting from `auto-approve-when-clean` when absent. */
+function parseUnlockMode(
+  value: string | undefined,
+  autoApproveWhenClean: boolean,
+): UnlockMode {
+  const normalized = normalize(value)?.toLowerCase();
+  if (normalized === undefined) {
+    return autoApproveWhenClean ? 'approved' : 'dismiss';
+  }
+  if (normalized === 'approved' || normalized === 'dismiss') {
+    return normalized;
+  }
+  throw invalidInput(`unlock-mode must be one of: ${UNLOCK_MODE_VALUES.join(', ')}`);
 }
 
 /** `min-severity-to-block`: absent or blank yields `high`; validates the same levels as `fail-on`. */
@@ -312,12 +330,14 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     'post-clean-review',
     DEFAULT_POST_CLEAN_REVIEW,
   );
+  const rawMinSeverityToBlock = normalize(raw.minSeverityToBlock);
   const minSeverityToBlock = parseMinSeverityToBlock(raw.minSeverityToBlock);
   const autoApproveWhenClean = parseBoolean(
     raw.autoApproveWhenClean,
     'auto-approve-when-clean',
     DEFAULT_AUTO_APPROVE_WHEN_CLEAN,
   );
+  const unlockMode = parseUnlockMode(raw.unlockMode, autoApproveWhenClean);
   const botLogin = normalize(raw.botLogin);
   const language = parseLanguage(raw.language);
   const includeReadme = parseBoolean(
@@ -341,7 +361,9 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     autoResolve,
     postCleanReview,
     minSeverityToBlock,
+    ...(rawMinSeverityToBlock !== undefined ? { minSeverityToBlockExplicit: true } : {}),
     autoApproveWhenClean,
+    unlockMode,
     ...(botLogin !== undefined ? { botLogin } : {}),
     includeReadme,
     language,
