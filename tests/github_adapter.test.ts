@@ -18,6 +18,7 @@ type AnyMock = Mock<(...args: unknown[]) => Promise<unknown>>;
 interface ClientMocks {
   readonly client: GitHubClient;
   readonly createReview: AnyMock;
+  readonly dismissReview: AnyMock;
   readonly updateReview: AnyMock;
   readonly createReviewComment: AnyMock;
   readonly createReply: AnyMock;
@@ -29,6 +30,7 @@ interface ClientMocks {
 
 function makeClient(): ClientMocks {
   const createReview = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
+  const dismissReview = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
   const updateReview = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
   const createReviewComment = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
   const createReply = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({});
@@ -38,13 +40,13 @@ function makeClient(): ClientMocks {
   const paginate = vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue([]);
   const client: GitHubClient = {
     rest: {
-      pulls: { createReview, updateReview, createReviewComment, createReplyForReviewComment: createReply },
+      pulls: { createReview, dismissReview, updateReview, createReviewComment, createReplyForReviewComment: createReply },
       issues: { createComment, updateComment },
     },
     graphql: graphql as unknown as GitHubClient['graphql'],
     paginate: paginate as unknown as GitHubClient['paginate'],
   };
-  return { client, createReview, updateReview, createReviewComment, createReply, createComment, updateComment, graphql, paginate };
+  return { client, createReview, dismissReview, updateReview, createReviewComment, createReply, createComment, updateComment, graphql, paginate };
 }
 
 /** Captures the spies and the logger, so assertions never read a method off the interface object. */
@@ -240,6 +242,36 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
     const threads = await adapter.readThreads(PR);
 
     expect(threads.map((t) => t.threadId)).toEqual(['T5']);
+  });
+
+  it('records RESOLVED status and sanitizes/truncates the latest developer reply to 4000 chars', async () => {
+    const m = makeClient();
+    const longReply = `<!-- hidden --> ${'x'.repeat(5_000)}`;
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T-resolved',
+          isResolved: true,
+          path: 'src/a.ts',
+          line: 10,
+          originalLine: 10,
+          comments: {
+            nodes: [
+              { databaseId: 701, body: BOT_BODY, author: { login: 'red-alert[bot]' } },
+              { databaseId: 702, body: 'First reply', author: { login: 'dev' } },
+              { databaseId: 703, body: longReply, author: { login: 'dev' } },
+            ],
+          },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const [thread] = await adapter.readThreads(PR);
+
+    expect(thread?.resolved).toBe(true);
+    expect(thread?.developerReply).toHaveLength(4_000);
+    expect(thread?.developerReply?.startsWith('x')).toBe(true);
   });
 
   it('follows pageInfo cursors until hasNextPage is false', async () => {
@@ -595,5 +627,47 @@ describe('GitHubProviderAdapter.upsertSummary', () => {
 
     await expect(adapter.upsertSummary(PR, 'body')).resolves.toBeUndefined();
     expect(adapter.canWrite).toBe(false);
+  });
+});
+
+
+describe('GitHubProviderAdapter blocking review management', () => {
+  it('returns the active bot CHANGES_REQUESTED review', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([
+      { id: 10, body: 'human', state: 'CHANGES_REQUESTED' },
+      { id: 77, body: SUMMARY_BODY, state: 'CHANGES_REQUESTED' },
+      { id: 80, body: SUMMARY_BODY, state: 'DISMISSED' },
+    ]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await expect(adapter.readActiveChangesRequestedReview(PR)).resolves.toEqual({ reviewId: 77 });
+  });
+
+  it('returns undefined when the latest bot review is not CHANGES_REQUESTED', async () => {
+    const m = makeClient();
+    m.paginate.mockResolvedValueOnce([
+      { id: 77, body: SUMMARY_BODY, state: 'CHANGES_REQUESTED' },
+      { id: 78, body: SUMMARY_BODY, state: 'APPROVED' },
+    ]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await expect(adapter.readActiveChangesRequestedReview(PR)).resolves.toBeUndefined();
+  });
+
+  it('dismisses the previous bot review with a message', async () => {
+    const m = makeClient();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const outcome = await adapter.dismissReview(PR, 77, 'Resolved or contested');
+
+    expect(outcome).toEqual({ posted: true, degraded: false });
+    expect(m.dismissReview).toHaveBeenCalledWith({
+      owner: 'acme',
+      repo: 'app',
+      pull_number: 7,
+      review_id: 77,
+      message: 'Resolved or contested',
+    });
   });
 });

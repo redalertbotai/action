@@ -11,6 +11,12 @@ export interface PublishMetrics {
   readonly publishDegraded?: boolean | undefined;
 }
 
+/** How a previous blocking review was cleared after blocking findings dropped to zero. */
+export interface BlockingUnlockSummary {
+  readonly mode: 'approved' | 'dismissed';
+  readonly blockingFindings: number;
+}
+
 /** Input required to render the step summary. Never carries raw diff text or secrets. */
 export interface SummaryInput {
   readonly analysisUuid?: string | undefined;
@@ -30,6 +36,8 @@ export interface SummaryInput {
   readonly contextSnippetsCount?: number | undefined;
   /** Characters used by `relatedContext[]`. Rendered only together with `contextSnippetsCount`. */
   readonly contextChars?: number | undefined;
+  /** Present when an active `CHANGES_REQUESTED` review was cleared in this run. */
+  readonly unlock?: BlockingUnlockSummary | undefined;
 }
 
 const SEVERITY_ORDER: readonly Severity[] = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
@@ -127,6 +135,7 @@ export function renderSummary(input: SummaryInput): string {
 
   lines.push(...outOfDiffSection(input.outOfDiffFindings ?? []));
   lines.push(...publishSection(input.publish));
+  lines.push(...unlockSection(input.unlock));
   lines.push(...fileSection('Ignored files', input.excludedFiles));
   lines.push(...fileSection('Truncated files', input.truncatedFiles));
 
@@ -160,6 +169,25 @@ function outOfDiffSection(findings: readonly Finding[]): string[] {
   }
   lines.push('');
   return lines;
+}
+
+/** Renders the blocking-review unlock record, only when an unlock happened. */
+function unlockSection(unlock: BlockingUnlockSummary | undefined): string[] {
+  if (unlock === undefined) {
+    return [];
+  }
+  const method =
+    unlock.mode === 'approved'
+      ? 'submitted an APPROVE review'
+      : 'dismissed the previous bot review';
+  return [
+    '### Blocking review unlocked',
+    '',
+    `- Blocking findings remaining: ${String(unlock.blockingFindings)}`,
+    `- Previous CHANGES_REQUESTED review cleared: ${method}.`,
+    '- Findings were resolved or contested; the blocking review was removed.',
+    '',
+  ];
 }
 
 /** Renders the publication counters, omitting absent values. */

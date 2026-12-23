@@ -144,6 +144,12 @@ function isPositiveLine(value: number | null | undefined): value is number {
   return typeof value === 'number' && value > 0;
 }
 
+/** Optional per-call behavior for an analysis submission. */
+export interface AnalyzeOptions {
+  /** Appends `?forceReanalyze=true` so the backend creates a new attempt for the commit. */
+  readonly forceReanalyze?: boolean;
+}
+
 export interface ApiClientConfig {
   readonly baseUrl: string;
   readonly apiKey: string;
@@ -182,11 +188,11 @@ export class ApiClient {
    * Submits the analysis and polls until a terminal status or the 305s deadline.
    * Throws `ActionError` with a classified code on every failure path.
    */
-  async analyze(request: AnalysisRequest): Promise<AnalysisResult> {
+  async analyze(request: AnalysisRequest, options: AnalyzeOptions = {}): Promise<AnalysisResult> {
     this.assertPayloadBudget(request);
     const startedAt = this.clock.now();
 
-    const submitted = await this.submit(request);
+    const submitted = await this.submit(request, options);
     this.logger.info(`analysis submitted (status=${submitted.status})`);
     if (TERMINAL_STATUSES.has(submitted.status)) {
       return this.finish(submitted);
@@ -208,10 +214,11 @@ export class ApiClient {
   }
 
   /** POST without retry: a retried submission could start a duplicate analysis. */
-  private async submit(request: AnalysisRequest): Promise<AnalysisResponse> {
+  private async submit(request: AnalysisRequest, options: AnalyzeOptions): Promise<AnalysisResponse> {
+    const query = options.forceReanalyze === true ? '?forceReanalyze=true' : '';
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}/v1/analyses/pr`, {
+      response = await this.fetchImpl(`${this.baseUrl}/v1/analyses/pr${query}`, {
         method: 'POST',
         headers: this.headers({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(request),

@@ -37,6 +37,9 @@ export interface RawInputs {
   readonly maxInlineComments?: string;
   readonly autoResolve?: string;
   readonly postCleanReview?: string;
+  readonly minSeverityToBlock?: string;
+  readonly autoApproveWhenClean?: string;
+  readonly botLogin?: string;
   readonly language?: string;
   readonly includeReadme?: string;
 }
@@ -50,6 +53,8 @@ const MAX_CONTEXT_ITEMS = 100;
 const DEFAULT_MAX_INLINE_COMMENTS = 25;
 const DEFAULT_AUTO_RESOLVE = true;
 const DEFAULT_POST_CLEAN_REVIEW = false;
+const DEFAULT_MIN_SEVERITY_TO_BLOCK: FailOn = 'high';
+const DEFAULT_AUTO_APPROVE_WHEN_CLEAN = false;
 const DEFAULT_INCLUDE_README = true;
 const DEFAULT_LANGUAGE = 'auto';
 const DEFAULT_GITLAB_URL = 'https://gitlab.com/api/v4';
@@ -112,6 +117,18 @@ function parseFailOn(value: string | undefined): FailOn {
   }
   if (!isFailOn(normalized)) {
     throw invalidInput(`fail-on must be one of: ${FAIL_ON_VALUES.join(', ')}`);
+  }
+  return normalized;
+}
+
+/** `min-severity-to-block`: absent or blank yields `high`; validates the same levels as `fail-on`. */
+function parseMinSeverityToBlock(value: string | undefined): FailOn {
+  const normalized = normalize(value)?.toLowerCase();
+  if (normalized === undefined) {
+    return DEFAULT_MIN_SEVERITY_TO_BLOCK;
+  }
+  if (!isFailOn(normalized)) {
+    throw invalidInput(`min-severity-to-block must be one of: ${FAIL_ON_VALUES.join(', ')}`);
   }
   return normalized;
 }
@@ -295,6 +312,13 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     'post-clean-review',
     DEFAULT_POST_CLEAN_REVIEW,
   );
+  const minSeverityToBlock = parseMinSeverityToBlock(raw.minSeverityToBlock);
+  const autoApproveWhenClean = parseBoolean(
+    raw.autoApproveWhenClean,
+    'auto-approve-when-clean',
+    DEFAULT_AUTO_APPROVE_WHEN_CLEAN,
+  );
+  const botLogin = normalize(raw.botLogin);
   const language = parseLanguage(raw.language);
   const includeReadme = parseBoolean(
     raw.includeReadme,
@@ -316,6 +340,9 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     maxInlineComments,
     autoResolve,
     postCleanReview,
+    minSeverityToBlock,
+    autoApproveWhenClean,
+    ...(botLogin !== undefined ? { botLogin } : {}),
     includeReadme,
     language,
     ...(llmOverride !== undefined ? { llmOverride } : {}),

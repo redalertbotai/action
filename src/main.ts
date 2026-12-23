@@ -12,7 +12,11 @@ import {
   type EffectiveIngressLimits,
   type IngressLimits,
 } from './domain/ingress_limits.js';
-import type { GitProviderAdapter, PrRef } from './adapters/git_provider.js';
+import type {
+  ActiveBlockingReview,
+  GitProviderAdapter,
+  PrRef,
+} from './adapters/git_provider.js';
 import {
   rank,
   type ActionConfig,
@@ -36,6 +40,7 @@ import { parseConfig, type RawInputs } from './inputs/config.js';
 import { Redactor } from './reporting/redact.js';
 import { renderSummary } from './reporting/summary.js';
 import { detectProvider, resolveContext } from './source/ci_context.js';
+import { evaluateEventGuard } from './source/event_guard.js';
 import { collectSecrets } from './source/secrets.js';
 import type { Clock } from './util/clock.js';
 
@@ -43,6 +48,7 @@ import type { Clock } from './util/clock.js';
 export interface ActionEnv {
   readonly GITHUB_REPOSITORY?: string | undefined;
   readonly GITHUB_EVENT_PATH?: string | undefined;
+  readonly GITHUB_EVENT_NAME?: string | undefined;
   readonly GITHUB_WORKSPACE?: string | undefined;
   readonly GITHUB_BASE_REF?: string | undefined;
   readonly GITHUB_SHA?: string | undefined;
@@ -106,6 +112,8 @@ const MAX_THREAD_RULE_ID_CHARS = 64;
 const MAX_DEVELOPER_REPLY_CHARS = 4_000;
 const MAX_PR_TEXT_CHARS = 4_000;
 const UNKNOWN_THREAD_METADATA = 'UNKNOWN';
+const DISMISS_MESSAGE =
+  'Blocking findings were resolved or contested; the CHANGES_REQUESTED block was removed by Red Alert Bot.';
 
 /** Parses `.redalertignore` content: trims, drops blanks and `#` comments. */
 export function parseIgnorePatterns(content: string): readonly string[] {
@@ -135,6 +143,22 @@ export function toOutputDecision(decision: ReviewDecision): NewReviewDecision {
   }
 }
 
+const BLOCKING_SEVERITY: Readonly<Record<Exclude<FailOn, 'none'>, Severity>> = {
+  critical: 'CRITICAL',
+  high: 'HIGH',
+  medium: 'MEDIUM',
+  low: 'LOW',
+};
+
+/** Counts active OPEN findings at or above `minSeverityToBlock` (`none` disables blocking). */
+export function countBlockingFindings(findings: readonly Finding[], minSeverityToBlock: FailOn): number {
+  if (minSeverityToBlock === 'none') {
+    return 0;
+  }
+  const threshold = rank(BLOCKING_SEVERITY[minSeverityToBlock]);
+  return findings.filter((finding) => finding.active && rank(finding.severity) >= threshold).length;
+}
+
 function normalizeInput(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
@@ -158,6 +182,9 @@ function readRawInputs(deps: ActionDeps): RawInputs {
   const maxInlineComments = opt('max-inline-comments');
   const autoResolve = opt('auto-resolve');
   const postCleanReview = opt('post-clean-review');
+  const minSeverityToBlock = opt('min-severity-to-block');
+  const autoApproveWhenClean = opt('auto-approve-when-clean');
+  const botLogin = opt('bot-login');
   const language = opt('language');
   const includeReadme = opt('include-readme');
   const provider = opt('provider');
@@ -184,6 +211,9 @@ function readRawInputs(deps: ActionDeps): RawInputs {
     ...(maxInlineComments !== undefined ? { maxInlineComments } : {}),
     ...(autoResolve !== undefined ? { autoResolve } : {}),
     ...(postCleanReview !== undefined ? { postCleanReview } : {}),
+    ...(minSeverityToBlock !== undefined ? { minSeverityToBlock } : {}),
+    ...(autoApproveWhenClean !== undefined ? { autoApproveWhenClean } : {}),
+    ...(botLogin !== undefined ? { botLogin } : {}),
     ...(language !== undefined ? { language } : {}),
     ...(includeReadme !== undefined ? { includeReadme } : {}),
   };
@@ -207,6 +237,7 @@ function buildRequest(
   prTitle: string | undefined,
   prDescription: string | undefined,
   limits: EffectiveIngressLimits,
+  redactor: Redactor,
 ): AnalysisRequest {
   return {
     provider: config.provider === 'github' ? 'GITHUB' : 'GITLAB',
@@ -218,7 +249,7 @@ function buildRequest(
       maxItems: limits.maxContextItems,
       maxTotalChars: limits.maxContextChars,
     }),
-    existingThreads: toAnalysisThreads(existingThreads),
+    existingThreads: toAnalysisThreads(existingThreads, redactor),
     language: config.language,
     ...(prTitle !== undefined ? { pr_title: prTitle } : {}),
     ...(prDescription !== undefined ? { pr_description: prDescription } : {}),
@@ -261,7 +292,10 @@ export function toAnalysisRelatedContext(
 }
 
 /** Maps internal threads to the API's `existingThreads[]` contract and limits. */
-export function toAnalysisThreads(threads: readonly ExistingThread[]): AnalysisExistingThread[] {
+export function toAnalysisThreads(
+  threads: readonly ExistingThread[],
+  redactor?: Redactor,
+): AnalysisExistingThread[] {
   const result: AnalysisExistingThread[] = [];
   for (const thread of threads) {
     if (result.length >= MAX_EXISTING_THREADS) {
@@ -273,10 +307,7 @@ export function toAnalysisThreads(threads: readonly ExistingThread[]): AnalysisE
     }
     const filePath = threadMetadata(thread.file, MAX_THREAD_FILE_PATH_CHARS);
     const ruleId = threadMetadata(thread.ruleId, MAX_THREAD_RULE_ID_CHARS);
-    const developerReply =
-      thread.developerReply === undefined
-        ? undefined
-        : thread.developerReply.slice(0, MAX_DEVELOPER_REPLY_CHARS);
+    const developerReply = sanitizeDeveloperReply(thread.developerReply, redactor);
     result.push({
       fingerprint,
       filePath: filePath ?? UNKNOWN_THREAD_METADATA,
@@ -286,6 +317,23 @@ export function toAnalysisThreads(threads: readonly ExistingThread[]): AnalysisE
     });
   }
   return result;
+}
+
+/** Strips hidden markers, redacts secrets and bounds the last developer reply. */
+function sanitizeDeveloperReply(
+  value: string | undefined,
+  redactor: Redactor | undefined,
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const stripped = value.replace(/<!--[\s\S]*?-->/g, '').trim();
+  if (stripped.length === 0) {
+    return undefined;
+  }
+  const redacted = redactor === undefined ? stripped : redactor.redact(stripped);
+  const bounded = redacted.slice(0, MAX_DEVELOPER_REPLY_CHARS);
+  return bounded.length > 0 ? bounded : undefined;
 }
 
 function threadMetadata(value: string | undefined, maxChars: number): string | undefined {
@@ -359,6 +407,15 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const provider = detectProvider(deps.env, raw.provider);
     const config = parseConfig(raw, provider);
     const payload = await loadPayload(deps);
+    const guard = evaluateEventGuard(payload, {
+      eventName: deps.env.GITHUB_EVENT_NAME,
+      botLogin: config.botLogin,
+    });
+    if (!guard.allowed) {
+      deps.info(redactor.redact(`Event skipped: ${guard.reason ?? 'not applicable'}.`));
+      applyOutputs(deps, '', 0, 'NONE', 'APPROVED');
+      return { kind: 'completed', failed: false, highestSeverity: 'NONE' };
+    }
     const context = resolveContext(deps.env, payload, provider);
 
     const rawDiff = await deps.diffSource.getDiff(context.baseSha, context.headSha);
@@ -431,12 +488,15 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         prTitle,
         prDescription,
         limits,
+        redactor,
       );
 
+    const analyzeOptions = guard.forceReanalyze ? { forceReanalyze: true } : {};
     let analysis: AnalysisResult;
     try {
       analysis = await createAnalysisClient(deps, redactor, config, limits).analyze(
         buildCurrentRequest(),
+        analyzeOptions,
       );
     } catch (error) {
       if (!(error instanceof ActionError) || error.code !== ActionErrorCode.PAYLOAD_TOO_LARGE) {
@@ -448,6 +508,7 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       slice = await prepareRelatedContext(deps, redactor, matcher, config, limits, res);
       analysis = await createAnalysisClient(deps, redactor, config, limits).analyze(
         buildCurrentRequest(),
+        analyzeOptions,
       );
     }
     if (analysis.status === 'FAILED' || analysis.status === 'LLM_OVERRIDE_REJECTED') {
@@ -460,7 +521,22 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const highest = analysis.highestSeverity;
     const fails = shouldFail(highest, config.failOn);
     const findings = analysis.findings;
-    const plan = planReview({
+    const blockingFindingsCount = countBlockingFindings(findings, config.minSeverityToBlock);
+    const activeBlockingReview = await readActiveBlockingReview(
+      deps,
+      redactor,
+      adapter,
+      prRef,
+      blockingFindingsCount,
+    );
+    const supportsInspection = typeof adapter.readActiveChangesRequestedReview === 'function';
+    const unlockMode: 'approved' | 'dismissed' | undefined =
+      blockingFindingsCount === 0 && config.autoApproveWhenClean && (activeBlockingReview !== undefined || !supportsInspection)
+        ? 'approved'
+        : blockingFindingsCount === 0 && !config.autoApproveWhenClean && activeBlockingReview !== undefined
+          ? 'dismissed'
+          : undefined;
+    const plannedReview = planReview({
       findings,
       existingThreads,
       files: res.files,
@@ -469,6 +545,8 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       failOn: config.failOn,
       headSha: context.headSha,
     });
+    const plan: ReviewPlan =
+      unlockMode === 'approved' ? { ...plannedReview, decision: 'APPROVE' } : plannedReview;
     const decision = toOutputDecision(plan.decision);
     const activeCount = findings.filter((f: Finding) => f.active).length;
 
@@ -480,7 +558,17 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       prRef,
       plan,
       context.headSha,
-      config.postCleanReview,
+      config.postCleanReview && unlockMode !== 'dismissed',
+      unlockMode === 'approved',
+    );
+    const unlockResult = await applyBlockingUnlock(
+      deps,
+      redactor,
+      adapter,
+      prRef,
+      unlockMode,
+      activeBlockingReview,
+      outcome,
     );
     const summaryMarkdown = renderSummary({
       analysisUuid: analysis.analysisUuid,
@@ -501,9 +589,12 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         threadsResolved: outcome.resolved,
         publishDegraded: outcome.degraded,
       },
+      ...(unlockResult !== undefined
+        ? { unlock: { mode: unlockResult, blockingFindings: blockingFindingsCount } }
+        : {}),
     });
     await deps.writeSummary(summaryMarkdown);
-    if (outcome.posted || adapter.summaryInReview !== true) {
+    if (outcome.posted || unlockResult === 'dismissed' || adapter.summaryInReview !== true) {
       await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
     }
 
@@ -674,6 +765,8 @@ export function degradationDetail(reason: PublishOutcome['reason']): string {
       return 'approval rejected; the token cannot approve its own pull request';
     case 'not-allowed-resolve':
       return 'thread resolution rejected; the token cannot resolve review threads';
+    case 'not-allowed-dismiss':
+      return 'review dismissal rejected; the token cannot dismiss this review';
     case 'position-rejected':
       return 'position rejected; inline comments could not be anchored and were routed to the summary';
     case undefined:
@@ -695,23 +788,32 @@ async function publishToProvider(
   plan: ReviewPlan,
   headSha: string,
   postCleanReview: boolean,
-): Promise<{ posted: boolean; degraded: boolean; resolved: number }> {
+  forceCleanReview: boolean,
+): Promise<{
+  posted: boolean;
+  degraded: boolean;
+  resolved: number;
+  reason?: PublishOutcome['reason'] | undefined;
+}> {
   const warn = (error: unknown): void => {
     deps.warning(redactor.redact(errorText(error)));
   };
 
+  const allowCleanReview = postCleanReview || forceCleanReview;
   const shouldPublish =
-    plan.hasChanges || (postCleanReview && plan.decision === 'APPROVE');
+    plan.hasChanges || (allowCleanReview && plan.decision === 'APPROVE');
   let posted = false;
   let degraded = false;
+  let reason: PublishOutcome['reason'] | undefined;
   if (shouldPublish) {
     try {
       const outcome = await provider.publishReview(prRef, plan, {
-        cleanReview: postCleanReview && !plan.hasChanges,
+        cleanReview: allowCleanReview && !plan.hasChanges,
         commitId: headSha,
       });
       posted = outcome.posted;
       degraded = outcome.degraded;
+      reason = outcome.reason;
       if (outcome.degraded) {
         deps.warning(
           redactor.redact(`Review publication was degraded (${degradationDetail(outcome.reason)}).`),
@@ -733,7 +835,105 @@ async function publishToProvider(
     }
   }
 
-  return { posted, degraded, resolved };
+  return { posted, degraded, resolved, ...(reason !== undefined ? { reason } : {}) };
+}
+
+const ACTIVE_REVIEW_METHOD_ALIASES = [
+  'readActiveChangesRequestedReview',
+  'getActiveChangesRequestedReview',
+  'findActiveChangesRequestedReview',
+  'readBlockingReview',
+  'getBlockingReview',
+] as const;
+
+function normalizeActiveReview(value: unknown): ActiveBlockingReview | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    return { reviewId: value };
+  }
+  if (typeof value !== 'object' || value === null) {
+    return undefined;
+  }
+  const record = value as { reviewId?: unknown; id?: unknown };
+  const reviewId = record.reviewId ?? record.id;
+  return typeof reviewId === 'number' && Number.isSafeInteger(reviewId)
+    ? { reviewId }
+    : undefined;
+}
+
+/** Reads the active blocking review only when no blocking finding remains. */
+async function readActiveBlockingReview(
+  deps: ActionDeps,
+  redactor: Redactor,
+  provider: GitProviderAdapter,
+  prRef: PrRef,
+  blockingFindingsCount: number,
+): Promise<ActiveBlockingReview | undefined> {
+  if (blockingFindingsCount > 0) {
+    return undefined;
+  }
+  const bridge = provider as unknown as Record<string, unknown>;
+  const methodName = ACTIVE_REVIEW_METHOD_ALIASES.find(
+    (name) => typeof bridge[name] === 'function',
+  );
+  if (methodName === undefined) {
+    return undefined;
+  }
+  try {
+    const method = bridge[methodName] as (pr: PrRef) => Promise<unknown>;
+    return normalizeActiveReview(await method.call(provider, prRef));
+  } catch (error) {
+    deps.warning(
+      redactor.redact(`Could not read the active review state: ${errorText(error)}`),
+    );
+    return undefined;
+  }
+}
+
+/** Applies the APPROVE or dismiss transition when findings are no longer blocking. */
+async function applyBlockingUnlock(
+  deps: ActionDeps,
+  redactor: Redactor,
+  provider: GitProviderAdapter,
+  prRef: PrRef,
+  mode: 'approved' | 'dismissed' | undefined,
+  activeReview: ActiveBlockingReview | undefined,
+  publishOutcome: { posted: boolean; degraded: boolean; reason?: PublishOutcome['reason'] | undefined },
+): Promise<'approved' | 'dismissed' | undefined> {
+  if (mode === undefined) {
+    return undefined;
+  }
+  const approveFailed =
+    !publishOutcome.posted ||
+    (publishOutcome.degraded && publishOutcome.reason === 'not-allowed-approve');
+  if (mode === 'approved' && !approveFailed) {
+    return 'approved';
+  }
+  if (activeReview === undefined || typeof provider.dismissReview !== 'function') {
+    if (mode === 'approved') {
+      deps.warning(
+        redactor.redact(
+          'Blocking review could not be cleared automatically because no active review was found to dismiss.',
+        ),
+      );
+    }
+    return undefined;
+  }
+  try {
+    const dismissed = await provider.dismissReview(
+      prRef,
+      activeReview.reviewId,
+      redactor.redact(DISMISS_MESSAGE),
+    );
+    if (dismissed.degraded) {
+      deps.warning(
+        redactor.redact(`Review dismissal was degraded (${degradationDetail(dismissed.reason)}).`),
+      );
+    }
+    return dismissed.posted ? 'dismissed' : undefined;
+  } catch (error) {
+    deps.warning(redactor.redact(`Could not dismiss the previous review: ${errorText(error)}`));
+    return undefined;
+  }
 }
 
 /** Upserts the `<!-- rca-summary -->` comment, isolated so a refusal never fails the action. */

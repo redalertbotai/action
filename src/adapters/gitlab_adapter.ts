@@ -22,7 +22,7 @@ import type { GitProviderAdapter, PrRef, ResolveOutcome } from './git_provider';
 /** Maximum characters kept from a bot note when building `bodySummary`. */
 const MAX_SUMMARY_CHARS = 200;
 /** Maximum characters kept from a developer reply. */
-const MAX_REPLY_CHARS = 500;
+const MAX_REPLY_CHARS = 4_000;
 /** Hard cap on discussion pages read, guarding against loops and huge MRs. */
 const MAX_PAGES = 10;
 /** Default page size for paginated endpoints. */
@@ -89,6 +89,11 @@ interface RawMergeRequest {
 
 interface RawNoteListResponse {
   readonly [index: number]: unknown;
+}
+
+/** Removes hidden HTML comments, trims and bounds a developer reply. */
+function sanitizeDeveloperReply(body: string, maxChars: number): string {
+  return body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, maxChars);
 }
 
 /** First non-empty line of a note body, hidden markers removed, capped in length. */
@@ -343,6 +348,8 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
       .filter((note) => !isBotComment(note.body ?? undefined) && note.system !== true)
       .map((note) => note.body ?? '');
     const lastHuman = humanBodies[humanBodies.length - 1];
+    const developerReply =
+      lastHuman === undefined ? undefined : sanitizeDeveloperReply(lastHuman, MAX_REPLY_CHARS);
     const firstBot = botNotes[0];
     if (firstBot === undefined) {
       return [];
@@ -363,8 +370,8 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
         ...(typeof firstBot.id === 'number' ? { commentId: firstBot.id } : {}),
         ...(path !== undefined ? { file: path } : {}),
         ...(typeof line === 'number' ? { line } : {}),
-        ...(lastHuman !== undefined
-          ? { developerReply: lastHuman.slice(0, MAX_REPLY_CHARS) }
+        ...(developerReply !== undefined && developerReply.length > 0
+          ? { developerReply }
           : {}),
       });
     }

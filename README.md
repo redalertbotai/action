@@ -20,6 +20,9 @@ collects the diff and a slice of related code context, submits an asynchronous a
 name: Red Alert Bot review
 on:
   pull_request:
+    types: [opened, synchronize, reopened, review_requested]
+  pull_request_review_thread:
+    types: [resolved, unresolved]
 
 permissions:
   contents: read
@@ -27,6 +30,10 @@ permissions:
 
 jobs:
   review:
+    if: >
+      (github.event_name == 'pull_request' && github.event.action != 'review_requested') ||
+      (github.event.action == 'review_requested' && (github.event.requested_reviewer.type == 'Bot' || endsWith(github.event.requested_reviewer.login, '[bot]'))) ||
+      (github.event_name == 'pull_request_review_thread' && contains(join(github.event.thread.comments.*.body, ' '), '<!-- rca-finding:'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,6 +45,19 @@ jobs:
           saas-api-key: ${{ secrets.RED_ALERT_BOT_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+The workflow guards avoid loops: `review_requested` runs only when the requested reviewer is the
+bot/app actor, and `pull_request_review_thread` runs only when a thread comment carries the hidden
+`<!-- rca-finding: ... -->` marker. Both events force a fresh backend attempt
+(`POST /v1/analyses/pr?forceReanalyze=true`) even for an already analyzed commit, sending
+`existingThreads[]` with `status` (`RESOLVED`/`UNRESOLVED`) and the latest `developerReply` so the
+engine can re-evaluate resolved or contested threads.
+
+When the polling result has zero open findings at or above `min-severity-to-block` and the bot has
+an active `CHANGES_REQUESTED` review, the action unlocks the PR: it submits an `APPROVE` review when
+`auto-approve-when-clean` is `true`, otherwise it dismisses the previous bot review. The summary
+records that findings were resolved or contested and the blocking review was removed. Set
+`bot-login` when the app login must be matched explicitly.
 
 ## GitLab CI
 
@@ -94,6 +114,9 @@ so the merge request base commit is available.
 | `max-inline-comments` | no | `25` | Maximum inline review comments published per run (positive integer). |
 | `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`). |
 | `post-clean-review` | no | `false` | Post a single clean review when the analysis reports no findings (`true` or `false`). |
+| `min-severity-to-block` | no | `high` | Lowest open-finding severity that blocks the PR: `critical`, `high`, `medium`, `low` or `none`. |
+| `auto-approve-when-clean` | no | `false` | When no blocking findings remain and the bot has an active `CHANGES_REQUESTED` review, submit an `APPROVE` review (`true`) or dismiss the previous bot review (`false`). |
+| `bot-login` | no | `''` | Optional bot/app login for the `review_requested` guard; when empty any `Bot`/`[bot]` reviewer is accepted. |
 
 `max-diff-chars` defaults to **200,000**, and `max-context-chars`/`max-context-items` default to
 the API maximums (**100,000** characters and **100** snippets). The dynamic API limits clamp these

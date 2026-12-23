@@ -13,6 +13,7 @@ vi.mock('@actions/exec', () => ({ getExecOutput: vi.fn() }));
 
 import {
   type ActionDeps,
+  countBlockingFindings,
   parseIgnorePatterns,
   runAction,
   shouldFail,
@@ -22,7 +23,12 @@ import {
 } from '../src/main';
 import type { GitProviderAdapter } from '../src/adapters/git_provider';
 import type { DiffSource } from '../src/git/git_diff_source';
-import type { ExistingThread, PublishOutcome, RelatedContextItem } from '../src/domain/models';
+import type {
+  ExistingThread,
+  PublishOutcome,
+  RelatedContextItem,
+  ReviewPlan,
+} from '../src/domain/models';
 import type { FetchLike } from '../src/client/api_client';
 import type { Clock } from '../src/util/clock';
 import { InMemoryWorkspaceReader, type WorkspaceReader } from '../src/context/workspace_reader';
@@ -97,6 +103,8 @@ interface FakeGitProvider {
   readonly publishReview: ReturnType<typeof vi.fn>;
   readonly resolveThread: ReturnType<typeof vi.fn>;
   readonly upsertSummary: ReturnType<typeof vi.fn>;
+  readonly readActiveChangesRequestedReview: ReturnType<typeof vi.fn>;
+  readonly dismissReview: ReturnType<typeof vi.fn>;
 }
 
 function makeGitProvider(
@@ -105,6 +113,8 @@ function makeGitProvider(
     publishOutcome?: PublishOutcome;
     canWrite?: boolean;
     summaryInReview?: boolean;
+    activeBlockingReview?: { readonly reviewId: number };
+    dismissOutcome?: PublishOutcome;
   } = {},
 ): FakeGitProvider {
   const readThreads = vi.fn(() => Promise.resolve(options.threads ?? []));
@@ -113,17 +123,33 @@ function makeGitProvider(
   );
   const resolveThread = vi.fn(() => Promise.resolve('resolved' as const));
   const upsertSummary = vi.fn(() => Promise.resolve());
+  const readActiveChangesRequestedReview = vi.fn(() =>
+    Promise.resolve(options.activeBlockingReview),
+  );
+  const dismissReview = vi.fn(() =>
+    Promise.resolve(options.dismissOutcome ?? { posted: true, degraded: false }),
+  );
   const provider: GitProviderAdapter = {
     readThreads,
     publishReview,
     resolveThread,
     upsertSummary,
+    readActiveChangesRequestedReview,
+    dismissReview,
     ...(options.summaryInReview !== undefined
       ? { summaryInReview: options.summaryInReview }
       : {}),
     canWrite: options.canWrite ?? true,
   };
-  return { provider, readThreads, publishReview, resolveThread, upsertSummary };
+  return {
+    provider,
+    readThreads,
+    publishReview,
+    resolveThread,
+    upsertSummary,
+    readActiveChangesRequestedReview,
+    dismissReview,
+  };
 }
 
 const instantClock: Clock = {
@@ -231,6 +257,21 @@ describe('shouldFail', () => {
     ['CRITICAL', 'none', false],
   ] as const)('severity %s with fail-on %s -> %s', (severity, failOn, expected) => {
     expect(shouldFail(severity, failOn)).toBe(expected);
+  });
+});
+
+describe('countBlockingFindings', () => {
+  const findings = [
+    { fingerprint: 'fp-high', severity: 'HIGH' as const, title: 'h', active: true },
+    { fingerprint: 'fp-low', severity: 'LOW' as const, title: 'l', active: true },
+    { fingerprint: 'fp-inactive', severity: 'CRITICAL' as const, title: 'i', active: false },
+  ];
+
+  it('counts active findings at or above the threshold', () => {
+    expect(countBlockingFindings(findings, 'high')).toBe(1);
+    expect(countBlockingFindings(findings, 'low')).toBe(2);
+    expect(countBlockingFindings(findings, 'critical')).toBe(0);
+    expect(countBlockingFindings(findings, 'none')).toBe(0);
   });
 });
 
@@ -596,6 +637,171 @@ describe('runAction', () => {
       { cleanReview: true, commitId: 'b'.repeat(40) },
     );
     expect(outputs['review-decision']).toBe('APPROVED');
+  });
+
+  it('runs review_requested only for the bot actor and forces reanalysis', async () => {
+    const payload = {
+      ...EVENT,
+      action: 'review_requested',
+      requested_reviewer: { login: 'red-alert-bot[bot]', type: 'Bot' },
+    };
+    const { deps, fetchCalls } = makeDeps({
+      readTextFile: (filePath) =>
+        Promise.resolve(filePath === EVENT_PATH ? JSON.stringify(payload) : ''),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(fetchCalls.some((url) => url.endsWith('/v1/analyses/pr?forceReanalyze=true'))).toBe(
+      true,
+    );
+  });
+
+  it('skips review_requested when the requested reviewer is a human', async () => {
+    const payload = {
+      ...EVENT,
+      action: 'review_requested',
+      requested_reviewer: { login: 'octocat', type: 'User' },
+    };
+    const { deps, fetchCalls } = makeDeps({
+      readTextFile: (filePath) =>
+        Promise.resolve(filePath === EVENT_PATH ? JSON.stringify(payload) : ''),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it('runs review_thread events only when the thread carries a Red Alert marker', async () => {
+    const withMarker = {
+      ...EVENT,
+      action: 'resolved',
+      thread: {
+        node_id: 'PRRT_1',
+        comments: [{ body: 'Finding\n<!-- rca-finding: fp-1 ruleId=SEC-SQLI -->' }],
+      },
+    };
+    const marked = makeDeps({
+      readTextFile: (filePath) =>
+        Promise.resolve(filePath === EVENT_PATH ? JSON.stringify(withMarker) : ''),
+    });
+
+    const markedOutcome = await runAction(marked.deps);
+    expect(markedOutcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(marked.fetchCalls.some((url) => url.endsWith('/v1/analyses/pr?forceReanalyze=true'))).toBe(
+      true,
+    );
+
+    const withoutMarker = {
+      ...EVENT,
+      action: 'resolved',
+      thread: { node_id: 'PRRT_2', comments: [{ body: 'Human discussion only' }] },
+    };
+    const unmarked = makeDeps({
+      readTextFile: (filePath) =>
+        Promise.resolve(filePath === EVENT_PATH ? JSON.stringify(withoutMarker) : ''),
+    });
+    const unmarkedOutcome = await runAction(unmarked.deps);
+    expect(unmarkedOutcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(unmarked.fetchCalls).toHaveLength(0);
+  });
+
+  it('sends forceReanalyze with RESOLVED existingThreads and sanitized developerReply', async () => {
+    const payload = {
+      ...EVENT,
+      action: 'resolved',
+      thread: {
+        node_id: 'PRRT_3',
+        comments: [{ body: 'Finding\n<!-- rca-finding: fp-resolved ruleId=SEC-SQLI -->' }],
+      },
+    };
+    const thread: ExistingThread = {
+      fingerprint: 'fp-resolved',
+      file: 'src/app.ts',
+      ruleId: 'SEC-SQLI',
+      resolved: true,
+      bodySummary: 'Prior finding',
+      developerReply: `<!-- hidden --> Resolved with allowlist ${'y'.repeat(5_000)}`,
+    };
+    const git = makeGitProvider({ threads: [thread] });
+    const { deps, fetchBodies, fetchCalls } = makeDeps({
+      gitProvider: git.provider,
+      readTextFile: (filePath) =>
+        Promise.resolve(filePath === EVENT_PATH ? JSON.stringify(payload) : ''),
+    });
+
+    await runAction(deps);
+
+    expect(fetchCalls.some((url) => url.endsWith('/v1/analyses/pr?forceReanalyze=true'))).toBe(
+      true,
+    );
+    const body = JSON.parse(fetchBodies[0] ?? '{}') as {
+      existingThreads: Array<Record<string, unknown>>;
+    };
+    expect(body.existingThreads).toHaveLength(1);
+    expect(body.existingThreads[0]).toMatchObject({
+      fingerprint: 'fp-resolved',
+      filePath: 'src/app.ts',
+      ruleId: 'SEC-SQLI',
+      status: 'RESOLVED',
+    });
+    const reply = body.existingThreads[0]?.['developerReply'];
+    expect(typeof reply).toBe('string');
+    expect(String(reply).startsWith('Resolved with allowlist')).toBe(true);
+    expect(String(reply)).not.toContain('<!-- hidden -->');
+    expect(String(reply)).toHaveLength(4_000);
+  });
+
+  it('transitions an active CHANGES_REQUESTED review to APPROVE when blocking findings clear', async () => {
+    const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
+    const { deps, outputs, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-unlock', status: 'COMPLETED', findings: [] },
+      getInput: (name) =>
+        name === 'auto-approve-when-clean' ? 'true' : (INPUTS[name] ?? ''),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(git.readActiveChangesRequestedReview).toHaveBeenCalledTimes(1);
+    expect(git.publishReview).toHaveBeenCalledTimes(1);
+    const plan = git.publishReview.mock.calls[0]?.[1] as ReviewPlan;
+    expect(plan.decision).toBe('APPROVE');
+    expect(git.publishReview).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ decision: 'APPROVE' }),
+      { cleanReview: true, commitId: 'b'.repeat(40) },
+    );
+    expect(git.dismissReview).not.toHaveBeenCalled();
+    expect(outputs['review-decision']).toBe('APPROVED');
+    expect(summaries[0]).toContain('Blocking review unlocked');
+    expect(summaries[0]).toContain('resolved or contested');
+    expect(summaries[0]).toContain('blocking review was removed');
+  });
+
+  it('dismisses the previous bot review when auto-approve-when-clean is disabled', async () => {
+    const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-dismiss', status: 'COMPLETED', findings: [] },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.dismissReview).toHaveBeenCalledTimes(1);
+    expect(git.dismissReview).toHaveBeenCalledWith(
+      expect.anything(),
+      99,
+      expect.stringContaining('resolved or contested'),
+    );
+    expect(summaries[0]).toContain('Blocking review unlocked');
+    expect(summaries[0]).toContain('dismissed the previous bot review');
   });
 
   it('renders publication metrics in the step summary', async () => {

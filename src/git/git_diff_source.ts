@@ -14,7 +14,25 @@ export interface ResolvedShas {
 
 /** Minimal shape of the pull request event payload used for SHA resolution. */
 export interface PullRequestEventPayload {
+  /** Webhook action (`opened`, `synchronize`, `review_requested`, `resolved`, ...). */
+  action?: string | undefined;
+  /** Top-level PR number; some events also carry it inside `pull_request.number`. */
+  number?: number | undefined;
+  requested_reviewer?: {
+    login?: string | null | undefined;
+    type?: string | null | undefined;
+  } | null;
+  thread?:
+    | {
+        node_id?: string | null | undefined;
+        body?: string | null | undefined;
+        comments?: readonly unknown[] | { readonly nodes?: readonly unknown[] | undefined } | null;
+        comment?: { body?: string | null | undefined } | null;
+      }
+    | null;
+  comment?: { body?: string | null | undefined } | null;
   pull_request?: {
+    number?: number | undefined;
     base?: { sha?: string | undefined } | undefined;
     head?: { sha?: string | undefined } | undefined;
     title?: string | null | undefined;

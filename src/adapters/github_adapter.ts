@@ -15,7 +15,13 @@ import {
 } from '../domain/fingerprint';
 import type { ExistingThread, InlineComment, PublishOutcome, ReviewPlan } from '../domain/models';
 import { buildReviewBody } from '../domain/review_planner';
-import type { GitProviderAdapter, PrRef, PublishOptions, ResolveOutcome } from './git_provider';
+import type {
+  ActiveBlockingReview,
+  GitProviderAdapter,
+  PrRef,
+  PublishOptions,
+  ResolveOutcome,
+} from './git_provider';
 
 /** Structural subset of the Octokit client used by the adapter. */
 export interface GitHubClient {
@@ -28,6 +34,14 @@ export interface GitHubClient {
         event: 'APPROVE' | 'COMMENT' | 'REQUEST_CHANGES';
         body: string;
         comments: readonly { path: string; line: number; side: 'RIGHT'; body: string }[];
+      }): Promise<unknown>;
+      dismissReview?(params: {
+        owner: string;
+        repo: string;
+        pull_number: number;
+        review_id: number;
+        message: string;
+        event?: 'DISMISS';
       }): Promise<unknown>;
       updateReview(params: {
         owner: string;
@@ -76,7 +90,7 @@ export interface GitHubClient {
 /** Maximum characters kept from a bot comment when building `bodySummary`. */
 const MAX_SUMMARY_CHARS = 200;
 /** Maximum characters kept from a developer reply. */
-const MAX_REPLY_CHARS = 500;
+const MAX_REPLY_CHARS = 4_000;
 
 const REVIEW_THREADS_QUERY = `
 query ($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
@@ -188,6 +202,12 @@ function statusOf(error: unknown): number | undefined {
   return undefined;
 }
 
+/** Removes hidden HTML comments, trims and bounds a developer reply. */
+function sanitizeDeveloperReply(body: string, maxChars: number): string {
+  const visible = body.replace(/<!--[\s\S]*?-->/g, '').trim();
+  return visible.slice(0, maxChars);
+}
+
 /** First non-empty line of a comment body, without hidden markers, capped in length. */
 function summarize(body: string, maxChars: number): string {
   const visible = body.replace(/<!--[\s\S]*?-->/g, '');
@@ -207,6 +227,8 @@ function toExistingThreads(threads: readonly NormalizedThread[]): ExistingThread
       continue;
     }
     const lastHuman = thread.humanBodies[thread.humanBodies.length - 1];
+    const developerReply =
+      lastHuman === undefined ? undefined : sanitizeDeveloperReply(lastHuman, MAX_REPLY_CHARS);
     const bodySummary = summarize(thread.botBody, MAX_SUMMARY_CHARS);
     for (const marker of markers) {
       result.push({
@@ -218,7 +240,9 @@ function toExistingThreads(threads: readonly NormalizedThread[]): ExistingThread
         ...(thread.commentId !== undefined ? { commentId: thread.commentId } : {}),
         ...(thread.path !== undefined ? { file: thread.path } : {}),
         ...(thread.line !== null ? { line: thread.line } : {}),
-        ...(lastHuman !== undefined ? { developerReply: lastHuman.slice(0, MAX_REPLY_CHARS) } : {}),
+        ...(developerReply !== undefined && developerReply.length > 0
+          ? { developerReply }
+          : {}),
       });
     }
   }
@@ -403,6 +427,57 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
       if (statusOf(error) === 403) {
         this.handleWriteFailure(error);
         return;
+      }
+      throw error;
+    }
+  }
+
+  async readActiveChangesRequestedReview(pr: PrRef): Promise<ActiveBlockingReview | undefined> {
+    const reviews = await this.client.paginate<RestReview>(
+      'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews',
+      { owner: pr.owner, repo: pr.repo, pull_number: pr.number, per_page: 100 },
+    );
+    let latestDecisive: RestReview | undefined;
+    for (const review of reviews) {
+      if (!isBotReviewBody(review.body)) {
+        continue;
+      }
+      if (review.state === 'CHANGES_REQUESTED' || review.state === 'APPROVED') {
+        latestDecisive = review;
+      }
+    }
+    if (latestDecisive === undefined || latestDecisive.state !== 'CHANGES_REQUESTED') {
+      return undefined;
+    }
+    return typeof latestDecisive.id === 'number'
+      ? { reviewId: latestDecisive.id }
+      : undefined;
+  }
+
+  async dismissReview(pr: PrRef, reviewId: number, message: string): Promise<PublishOutcome> {
+    if (!this.writable) {
+      return { posted: false, degraded: true, reason: 'forbidden' };
+    }
+    const pulls = this.client.rest.pulls;
+    if (typeof pulls.dismissReview !== 'function') {
+      return { posted: false, degraded: true, reason: 'not-allowed-dismiss' };
+    }
+    try {
+      await pulls.dismissReview({
+        owner: pr.owner,
+        repo: pr.repo,
+        pull_number: pr.number,
+        review_id: reviewId,
+        message,
+      });
+      return { posted: true, degraded: false };
+    } catch (error) {
+      const status = statusOf(error);
+      if (status === 403) {
+        return this.handleWriteFailure(error);
+      }
+      if (status === 422) {
+        return { posted: false, degraded: true, reason: 'not-allowed-dismiss' };
       }
       throw error;
     }

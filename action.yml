@@ -84,6 +84,18 @@ inputs:
     description: 'Whether a clean review is posted when the analysis reports no findings (true or false).'
     required: false
     default: 'false'
+  min-severity-to-block:
+    description: 'Lowest open-finding severity that blocks the pull request: critical, high, medium, low or none. An active CHANGES_REQUESTED review is cleared when no open finding reaches this threshold.'
+    required: false
+    default: 'high'
+  auto-approve-when-clean:
+    description: 'When no blocking findings remain and the bot has an active CHANGES_REQUESTED review: submit an APPROVE review (true) or dismiss the previous bot review (false).'
+    required: false
+    default: 'false'
+  bot-login:
+    description: 'Optional GitHub login of the bot/app actor that owns this Action. review_requested runs only when requested_reviewer.login matches it; when empty any Bot or [bot] login is accepted.'
+    required: false
+    default: ''
   include-readme:
     description: 'Include the root README.md as the last related-context snippet when item and character budgets allow (true or false).'
     required: false
@@ -97,7 +109,7 @@ outputs:
   highest-severity:
     description: 'Highest severity among findings: CRITICAL, HIGH, MEDIUM, LOW or NONE.'
   review-decision:
-    description: 'Review decision: APPROVED or CHANGES_REQUESTED.'
+    description: 'Review decision: APPROVED, CHANGES_REQUESTED or COMMENTED.'
 
 runs:
   using: 'node20'

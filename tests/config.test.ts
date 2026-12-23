@@ -51,10 +51,13 @@ describe('parseConfig defaults', () => {
       maxInlineComments: 25,
       autoResolve: true,
       postCleanReview: false,
+      minSeverityToBlock: 'high',
+      autoApproveWhenClean: false,
       includeReadme: true,
       language: 'auto',
     });
     expect(config).not.toHaveProperty('llmOverride');
+    expect(config).not.toHaveProperty('botLogin');
   });
 
   it('treats blank optional inputs as absent', () => {
@@ -145,6 +148,37 @@ describe('fail-on validation', () => {
     expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
     expect(error.message).toContain('fail-on');
     expectNoLeak(error, ['severe-ish']);
+  });
+});
+
+describe('min-severity-to-block and auto-approve-when-clean', () => {
+  it('parses the blocking threshold and boolean flag', () => {
+    const config = parseConfig({
+      ...BASE,
+      minSeverityToBlock: ' MEDIUM ',
+      autoApproveWhenClean: 'true',
+      botLogin: ' red-alert-bot[bot] ',
+    });
+    expect(config.minSeverityToBlock).toBe('medium');
+    expect(config.autoApproveWhenClean).toBe(true);
+    expect(config.botLogin).toBe('red-alert-bot[bot]');
+  });
+
+  it('rejects an unknown min-severity-to-block without echoing it', () => {
+    const error = errorOf(() =>
+      parseConfig({ ...BASE, minSeverityToBlock: 'blocker-secret' }),
+    );
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('min-severity-to-block');
+    expectNoLeak(error, ['blocker-secret']);
+  });
+
+  it('rejects a non-boolean auto-approve-when-clean value', () => {
+    const error = errorOf(() =>
+      parseConfig({ ...BASE, autoApproveWhenClean: 'yes' }),
+    );
+    expect(error.code).toBe(ActionErrorCode.INVALID_INPUT);
+    expect(error.message).toContain('auto-approve-when-clean');
   });
 });
 

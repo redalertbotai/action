@@ -1,6 +1,9 @@
 name: Red Alert Bot review
 on:
   pull_request:
+    types: [opened, synchronize, reopened, review_requested]
+  pull_request_review_thread:
+    types: [resolved, unresolved]
 
 permissions:
   contents: read
@@ -8,6 +11,10 @@ permissions:
 
 jobs:
   review:
+    if: >
+      (github.event_name == 'pull_request' && github.event.action != 'review_requested') ||
+      (github.event.action == 'review_requested' && (github.event.requested_reviewer.type == 'Bot' || endsWith(github.event.requested_reviewer.login, '[bot]'))) ||
+      (github.event_name == 'pull_request_review_thread' && contains(join(github.event.thread.comments.*.body, ' '), '<!-- rca-finding:'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
