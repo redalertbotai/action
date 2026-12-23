@@ -21,8 +21,6 @@ name: Red Alert Bot review
 on:
   pull_request:
     types: [opened, synchronize, reopened, review_requested]
-  pull_request_review_thread:
-    types: [resolved, unresolved]
 
 permissions:
   contents: read
@@ -31,9 +29,9 @@ permissions:
 jobs:
   review:
     if: >
-      (github.event_name == 'pull_request' && github.event.action != 'review_requested') ||
-      (github.event.action == 'review_requested' && (github.event.requested_reviewer.type == 'Bot' || endsWith(github.event.requested_reviewer.login, '[bot]'))) ||
-      (github.event_name == 'pull_request_review_thread' && contains(join(github.event.thread.comments.*.body, ' '), '<!-- rca-finding:'))
+      github.event.action != 'review_requested' ||
+      github.event.requested_reviewer.type == 'Bot' ||
+      endsWith(github.event.requested_reviewer.login, '[bot]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,12 +44,14 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-The workflow guards avoid loops: `review_requested` runs only when the requested reviewer is the
-bot/app actor, and `pull_request_review_thread` runs only when a thread comment carries the hidden
-`<!-- rca-finding: ... -->` marker. Both events force a fresh backend attempt
-(`POST /v1/analyses/pr?forceReanalyze=true`) even for an already analyzed commit, sending
-`existingThreads[]` with `status` (`RESOLVED`/`UNRESOLVED`) and the latest `developerReply` so the
-engine can re-evaluate resolved or contested threads.
+The workflow guard avoids loops: `review_requested` runs only when the requested reviewer is the
+bot/app actor, and forces a fresh backend attempt (`POST /v1/analyses/pr?forceReanalyze=true`) even
+for an already analyzed commit, sending `existingThreads[]` with `status`
+(`RESOLVED`/`UNRESOLVED`) and the latest `developerReply` so the engine can re-evaluate resolved or
+contested threads. The action also guards `pull_request_review_thread` payloads (only threads
+carrying the hidden `<!-- rca-finding: ... -->` marker are processed); GitHub Actions does not
+expose that webhook as a native workflow trigger, so wire it through `repository_dispatch` or an
+external webhook bridge if you need thread-resolved reruns.
 
 When the polling result has zero open findings at or above `min-severity-to-block` and the bot has
 an active `CHANGES_REQUESTED` review, the action unlocks the PR: it submits an `APPROVE` review when

@@ -8,8 +8,8 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 
 - Re-evaluation and `CHANGES_REQUESTED` unlock cycle: `pull_request` (`opened`, `synchronize`,
-  `reopened`, `review_requested`) and `pull_request_review_thread` (`resolved`, `unresolved`)
-  triggers with loop guards for bot-only `review_requested` and marker-only threads.
+  `reopened`, `review_requested`) triggers with a bot-only `review_requested` loop guard; the
+  action also guards `pull_request_review_thread` payloads for marker-bearing threads.
 - `POST /v1/analyses/pr?forceReanalyze=true` for re-request and thread events; GraphQL
   `existingThreads[]` now carries `status` (`RESOLVED`/`UNRESOLVED`) and the sanitized latest
   `developerReply` (up to 4000 chars).
