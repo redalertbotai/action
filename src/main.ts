@@ -530,6 +530,15 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         thread.developerReply !== undefined &&
         thread.developerReply.trim().length > 0,
     );
+    const plannedReview = planReview({
+      findings,
+      existingThreads,
+      files: res.files,
+      maxInlineComments: config.maxInlineComments,
+      autoResolve: config.autoResolve && !unresolvedDeveloperReply,
+      failOn: config.failOn,
+      headSha: context.headSha,
+    });
     const activeBlockingReview = await readActiveBlockingReview(
       deps,
       redactor,
@@ -538,7 +547,10 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       blockingFindingsCount,
     );
     const supportsInspection = typeof adapter.readActiveChangesRequestedReview === 'function';
-    const canUnlock = blockingFindingsCount === 0 && !unresolvedDeveloperReply;
+    const canUnlock =
+      blockingFindingsCount === 0 &&
+      !unresolvedDeveloperReply &&
+      plannedReview.decision !== 'REQUEST_CHANGES';
     if (blockingFindingsCount === 0 && unresolvedDeveloperReply && activeBlockingReview !== undefined) {
       deps.warning(
         redactor.redact(
@@ -552,15 +564,6 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         : canUnlock && !config.autoApproveWhenClean && activeBlockingReview !== undefined
           ? 'dismissed'
           : undefined;
-    const plannedReview = planReview({
-      findings,
-      existingThreads,
-      files: res.files,
-      maxInlineComments: config.maxInlineComments,
-      autoResolve: config.autoResolve && !unresolvedDeveloperReply,
-      failOn: config.failOn,
-      headSha: context.headSha,
-    });
     const reviewWithoutApproval =
       unresolvedDeveloperReply && plannedReview.decision === 'APPROVE'
         ? { ...plannedReview, decision: 'COMMENT' as const }

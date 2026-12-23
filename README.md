@@ -55,8 +55,9 @@ expose that webhook as a native workflow trigger, so wire it through `repository
 external webhook bridge if you need thread-resolved reruns.
 
 When the polling result has zero open findings at or above `min-severity-to-block` and the bot has
-an active `CHANGES_REQUESTED` review, the action unlocks the PR (unless an unresolved thread still
-carries a developer reply, which requires the thread to be resolved first): it submits an `APPROVE` review when
+an active `CHANGES_REQUESTED` review and the planned review decision is not `REQUEST_CHANGES`, the
+action unlocks the PR (unless an unresolved thread still carries a developer reply, which requires
+the thread to be resolved first): it submits an `APPROVE` review when
 `auto-approve-when-clean` is `true`, otherwise it dismisses the previous bot review. The summary
 records that findings were resolved or contested and the blocking review was removed. Set
 `bot-login` when the app login must be matched explicitly.

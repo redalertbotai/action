@@ -860,6 +860,35 @@ describe('runAction', () => {
     );
   });
 
+  it('does not convert a REQUEST_CHANGES plan into APPROVE when fail-on still requires changes', async () => {
+    const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
+    const { deps, outputs } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: {
+        analysisUuid: 'uuid-request-changes',
+        status: 'COMPLETED',
+        findings: [HIGH_FINDING],
+      },
+      getInput: (name) => {
+        if (name === 'auto-approve-when-clean') return 'true';
+        if (name === 'min-severity-to-block') return 'critical';
+        if (name === 'fail-on') return 'high';
+        return INPUTS[name] ?? '';
+      },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true, highestSeverity: 'HIGH' });
+    expect(git.dismissReview).not.toHaveBeenCalled();
+    expect(git.publishReview).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ decision: 'APPROVE' }),
+      expect.anything(),
+    );
+    expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+  });
+
   it('dismisses the previous bot review when auto-approve-when-clean is disabled', async () => {
     const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
     const { deps, summaries } = makeDeps({
