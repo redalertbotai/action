@@ -290,6 +290,7 @@ function parseProviderConfig(
 export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'): ActionConfig {
   const saasApiKey = requireValue(raw.saasApiKey, 'saas-api-key');
   const providerConfig = parseProviderConfig(raw, provider);
+  const rawFailOn = normalize(raw.failOn);
   const failOn = parseFailOn(raw.failOn);
   const apiUrl = ensureHttps(normalize(raw.apiUrl) ?? DEFAULT_API_URL, 'api-url');
   const maxDiffChars = parsePositiveInt(
@@ -351,6 +352,7 @@ export function parseConfig(raw: RawInputs, provider: GitProviderName = 'github'
     provider,
     ...providerConfig,
     failOn,
+    ...(rawFailOn !== undefined ? { failOnExplicit: true } : {}),
     apiUrl,
     maxDiffChars,
     maxContextChars,

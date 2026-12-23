@@ -103,7 +103,7 @@ so the merge request base commit is available.
 | `gitlab-token` | when provider is `gitlab` | — | GitLab token (Project or Group Access Token, or `CI_JOB_TOKEN` with `job-token`). Never logged. |
 | `gitlab-url` | no | `''` | GitLab API v4 base URL. HTTPS required unless `localhost`/`127.0.0.1`. Empty uses `CI_API_V4_URL`, then `https://gitlab.com/api/v4`. |
 | `gitlab-auth` | no | `private-token` | GitLab auth mode: `private-token` (PRIVATE-TOKEN header) or `job-token` (JOB-TOKEN header, GitLab 16.0+). |
-| `fail-on` | no | `high` | Lowest severity that fails the step: `critical`, `high`, `medium`, `low`, `none`. `none` never fails. |
+| `fail-on` | no | `high` | Fallback blocking severity when the API returns no policy and `min-severity-to-block` is not set: `critical`, `high`, `medium`, `low`, `none`. If both local inputs are set, the strictest wins. |
 | `api-url` | no | `https://api.redalertbot.ai` | API base URL. HTTPS required unless `localhost`/`127.0.0.1`. |
 | `max-diff-chars` | no | `200000` | Max characters of filtered diff sent to the API. |
 | `max-context-chars` | no | `100000` | Max characters of related code context sent to the API (`0` to `100000`). |
@@ -117,7 +117,7 @@ so the merge request base commit is available.
 | `max-inline-comments` | no | `25` | Maximum inline review comments published per run (positive integer). |
 | `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`). |
 | `post-clean-review` | no | `false` | Post a single clean review when the analysis reports no findings (`true` or `false`). |
-| `min-severity-to-block` | no | `high` | Fallback minimum blocking severity when the API returns no Web policy: `critical`, `high`, `medium`, `low` or `none`. |
+| `min-severity-to-block` | no | `high` | Optional override for the minimum blocking severity: `critical`, `high`, `medium`, `low` or `none`. The API Web policy is primary unless a local explicit override is stricter; with neither local input set the default is `high`. |
 | `auto-approve-when-clean` | no | `false` | Backward-compatible boolean alias for `unlock-mode` (`true` -> `approved`, `false` -> `dismiss`). |
 | `unlock-mode` | no | derived | How to clear an active `CHANGES_REQUESTED` review when no blocking findings remain: `approved` or `dismiss`. Empty derives from `auto-approve-when-clean`. |
 | `bot-login` | no | `''` | Bot/app login required for the `review_requested` guard, thread-marker trust, and `CHANGES_REQUESTED` unlock/dismiss; when empty those guards fail closed. |

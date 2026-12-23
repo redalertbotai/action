@@ -196,6 +196,8 @@ export interface ActionConfig {
   readonly gitlabUrl?: string;
   readonly gitlabAuth?: GitLabAuthMode;
   readonly failOn: FailOn;
+  /** Set when `fail-on` was explicitly supplied by the caller. */
+  readonly failOnExplicit?: boolean;
   readonly apiUrl: string;
   readonly maxDiffChars: number;
   readonly maxContextChars: number;
