@@ -150,6 +150,46 @@ const BLOCKING_SEVERITY: Readonly<Record<Exclude<FailOn, 'none'>, Severity>> = {
   low: 'LOW',
 };
 
+const THRESHOLD_RANK: Readonly<Record<FailOn, number>> = {
+  none: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
+/** Picks the strictest threshold: lower non-`none` severity blocks more findings. */
+function mostRestrictiveThreshold(values: readonly FailOn[]): FailOn {
+  const active = values.filter((value) => value !== 'none');
+  if (active.length === 0) {
+    return values.includes('none') ? 'none' : 'high';
+  }
+  return active.reduce((best, current) =>
+    THRESHOLD_RANK[current] < THRESHOLD_RANK[best] ? current : best,
+  );
+}
+
+/**
+ * Resolves the single blocking threshold: API Web policy first, with any explicit local
+ * override winning only when stricter; otherwise the strictest explicit local input, then `high`.
+ */
+export function resolveEffectiveMinSeverityToBlock(
+  config: Pick<ActionConfig, 'failOn' | 'minSeverityToBlock' | 'failOnExplicit' | 'minSeverityToBlockExplicit'>,
+  apiThreshold: FailOn | undefined,
+): FailOn {
+  const local: FailOn[] = [];
+  if (config.failOnExplicit === true) {
+    local.push(config.failOn);
+  }
+  if (config.minSeverityToBlockExplicit === true) {
+    local.push(config.minSeverityToBlock);
+  }
+  if (apiThreshold !== undefined) {
+    return mostRestrictiveThreshold([apiThreshold, ...local]);
+  }
+  return mostRestrictiveThreshold(local);
+}
+
 /** Counts active OPEN findings at or above `minSeverityToBlock` (`none` disables blocking). */
 export function countBlockingFindings(findings: readonly Finding[], minSeverityToBlock: FailOn): number {
   if (minSeverityToBlock === 'none') {
@@ -526,9 +566,10 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     const findings = analysis.findings;
     // Web-configured policy returned by the API is the single source of truth; local inputs are
     // only a fallback. `min-severity-to-block` wins over `fail-on` when explicitly supplied.
-    const effectiveMinSeverityToBlock: FailOn =
-      analysis.minSeverityToBlock ??
-      (config.minSeverityToBlockExplicit === true ? config.minSeverityToBlock : config.failOn);
+    const effectiveMinSeverityToBlock = resolveEffectiveMinSeverityToBlock(
+      config,
+      analysis.minSeverityToBlock,
+    );
     const usePolicyBlockingCount =
       analysis.minSeverityToBlock === undefined && analysis.blockingFindingsCount !== undefined;
     const blockingFindingsCount = usePolicyBlockingCount

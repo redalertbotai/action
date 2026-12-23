@@ -20,7 +20,9 @@ All notable changes to this project are documented in this file. The format foll
 - Blocking policy now prefers the Web API threshold (`policy.minSeverityToBlock` /
   `minSeverityToBlock`, or a blocking count) and unifies review decision, exit code and unlock over
   that single threshold; informational findings below it are still published while
-  `CHANGES_REQUESTED` is cleared by `unlock-mode: approved`/`dismiss`.
+  `CHANGES_REQUESTED` is cleared by `unlock-mode: approved`/`dismiss`. Removed static defaults from
+  `fail-on`/`min-severity-to-block` in `action.yml`; explicit local inputs combine as the strictest
+  threshold, with `high` only as the final fallback.
 - Hardened guards: `review_requested`, thread markers and blocking-review discovery require the
   configured `bot-login` (matching reviewer/comment/review author), skipped events no longer
   emit `APPROVED` outputs, and automatic unlock is withheld while an unresolved thread carries a

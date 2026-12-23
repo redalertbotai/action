@@ -33,9 +33,8 @@ inputs:
     required: false
     default: 'private-token'
   fail-on:
-    description: 'Fallback blocking severity when the API returns no policy and min-severity-to-block is not explicitly set: critical, high, medium, low or none.'
+    description: 'Fallback blocking severity when the API returns no policy and min-severity-to-block is not explicitly set: critical, high, medium, low or none. Defaults to high when neither is provided.'
     required: false
-    default: 'high'
   api-url:
     description: 'Red Alert Bot API base URL. Must use HTTPS unless targeting localhost or 127.0.0.1.'
     required: false
@@ -85,9 +84,8 @@ inputs:
     required: false
     default: 'false'
   min-severity-to-block:
-    description: 'Fallback minimum severity that blocks the pull request: critical, high, medium, low or none. The Web policy returned by the analysis API (policy.minSeverityToBlock/minSeverityToBlock) takes precedence; the same threshold drives review decision, exit code, and unlock.'
+    description: 'Optional override for the minimum severity that blocks the pull request: critical, high, medium, low or none. The Web API policy takes precedence unless this explicit override is more restrictive; the same effective threshold drives review decision, exit code, and unlock.'
     required: false
-    default: 'high'
   auto-approve-when-clean:
     description: 'Backward-compatible boolean alias for unlock-mode: true -> approved, false -> dismiss. Ignored when unlock-mode is set.'
     required: false

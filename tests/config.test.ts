@@ -94,7 +94,15 @@ describe('parseConfig defaults', () => {
   });
 
   it('normalizes fail-on casing and whitespace', () => {
-    expect(parseConfig({ ...BASE, failOn: ' NONE ' }).failOn).toBe('none');
+    const config = parseConfig({ ...BASE, failOn: ' NONE ' });
+    expect(config.failOn).toBe('none');
+    expect(config.failOnExplicit).toBe(true);
+  });
+
+  it('does not mark defaulted thresholds as explicit', () => {
+    const config = parseConfig(BASE);
+    expect(config).not.toHaveProperty('failOnExplicit');
+    expect(config).not.toHaveProperty('minSeverityToBlockExplicit');
   });
 
   it('accepts every documented fail-on value', () => {

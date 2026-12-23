@@ -15,6 +15,7 @@ import {
   type ActionDeps,
   countBlockingFindings,
   parseIgnorePatterns,
+  resolveEffectiveMinSeverityToBlock,
   runAction,
   shouldFail,
   toAnalysisRelatedContext,
@@ -273,6 +274,61 @@ describe('countBlockingFindings', () => {
     expect(countBlockingFindings(findings, 'low')).toBe(2);
     expect(countBlockingFindings(findings, 'critical')).toBe(0);
     expect(countBlockingFindings(findings, 'none')).toBe(0);
+  });
+});
+
+describe('resolveEffectiveMinSeverityToBlock', () => {
+  const config = {
+    failOn: 'high' as const,
+    minSeverityToBlock: 'high' as const,
+  };
+
+  it('uses fail-on: low when min-severity-to-block is not explicit and the API has no policy', () => {
+    expect(
+      resolveEffectiveMinSeverityToBlock(
+        { ...config, failOn: 'low', failOnExplicit: true },
+        undefined,
+      ),
+    ).toBe('low');
+  });
+
+  it('applies the strictest explicit local input when both are provided', () => {
+    expect(
+      resolveEffectiveMinSeverityToBlock(
+        {
+          failOn: 'high',
+          failOnExplicit: true,
+          minSeverityToBlock: 'medium',
+          minSeverityToBlockExplicit: true,
+        },
+        undefined,
+      ),
+    ).toBe('medium');
+    expect(
+      resolveEffectiveMinSeverityToBlock(
+        {
+          failOn: 'none',
+          failOnExplicit: true,
+          minSeverityToBlock: 'high',
+          minSeverityToBlockExplicit: true,
+        },
+        undefined,
+      ),
+    ).toBe('high');
+  });
+
+  it('keeps the API policy unless a local override is stricter', () => {
+    expect(
+      resolveEffectiveMinSeverityToBlock({ ...config, failOn: 'critical', failOnExplicit: true }, 'high'),
+    ).toBe('high');
+    expect(
+      resolveEffectiveMinSeverityToBlock({ ...config, failOn: 'low', failOnExplicit: true }, 'high'),
+    ).toBe('low');
+    expect(resolveEffectiveMinSeverityToBlock(config, 'critical')).toBe('critical');
+  });
+
+  it('defaults to high when neither the API nor local inputs provide a threshold', () => {
+    expect(resolveEffectiveMinSeverityToBlock(config, undefined)).toBe('high');
   });
 });
 
@@ -884,8 +940,8 @@ describe('runAction', () => {
           policy: { minSeverityToBlock: 'high' },
         },
         getInput: (name) => {
-          if (name === 'fail-on') return 'low';
-          if (name === 'min-severity-to-block') return 'low';
+          if (name === 'fail-on') return '';
+          if (name === 'min-severity-to-block') return '';
           if (name === 'unlock-mode') return mode;
           return INPUTS[name] ?? '';
         },
@@ -948,6 +1004,42 @@ describe('runAction', () => {
     expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
     expect(summaries[0]).not.toContain('Blocking review unlocked');
   });
+
+  it.each(['LOW', 'MEDIUM'] as const)(
+    'blocks %s findings when only fail-on: low is set and the API sends no policy',
+    async (severity) => {
+      const finding = {
+        fingerprint: `fp-${severity.toLowerCase()}`,
+        severity,
+        file: 'src/app.ts',
+        line: 2,
+        title: `${severity} finding`,
+        active: true,
+      };
+      const git = makeGitProvider();
+      const { deps, outputs, summaries } = makeDeps({
+        gitProvider: git.provider,
+        fetchBody: {
+          analysisUuid: `uuid-fail-low-${severity}`,
+          status: 'COMPLETED',
+          findings: [finding],
+        },
+        getInput: (name) => {
+          if (name === 'fail-on') return 'low';
+          if (name === 'min-severity-to-block') return '';
+          return INPUTS[name] ?? '';
+        },
+      });
+
+      const outcome = await runAction(deps);
+
+      expect(outcome).toMatchObject({ kind: 'completed', failed: true, highestSeverity: severity });
+      expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+      const plan = git.publishReview.mock.calls[0]?.[1] as ReviewPlan;
+      expect(plan.decision).toBe('REQUEST_CHANGES');
+      expect(summaries[0]).not.toContain('Blocking review unlocked');
+    },
+  );
 
   it('honors the API blocking count when the response omits a severity threshold', async () => {
     const git = makeGitProvider({ activeBlockingReview: { reviewId: 99 } });
