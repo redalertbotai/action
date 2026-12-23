@@ -7,12 +7,7 @@
  * Comment bodies must already be redacted by the caller; this adapter never logs them.
  */
 import type { Logger } from '../client/api_client';
-import {
-  formatFindingMarker,
-  isBotComment,
-  isSummaryComment,
-  parseFindingMarkers,
-} from '../domain/fingerprint';
+import { formatFindingMarker, isSummaryComment, parseFindingMarkers } from '../domain/fingerprint';
 import type { ExistingThread, InlineComment, PublishOutcome, ReviewPlan } from '../domain/models';
 import { buildReviewBody } from '../domain/review_planner';
 import type {
@@ -123,6 +118,7 @@ mutation ($threadId: ID!) {
 interface GqlComment {
   readonly databaseId?: number | null;
   readonly body: string;
+  readonly author?: { readonly login?: string | null } | null;
 }
 
 interface GqlThread {
@@ -148,6 +144,7 @@ interface GqlThreadsResponse {
 interface RestReviewComment {
   readonly id: number;
   readonly body: string;
+  readonly user?: { readonly login?: string | null } | null;
   readonly path?: string;
   readonly line?: number | null;
   readonly original_line?: number | null;
@@ -181,6 +178,13 @@ function reviewStateFor(decision: ReviewPlan['decision']): string {
   }
 }
 
+/** One review thread comment with its normalized author identity. */
+interface NormalizedThreadComment {
+  readonly body: string;
+  /** Lowercase login with an optional `[bot]` suffix removed. */
+  readonly authorLogin?: string;
+}
+
 /** Provider-neutral view of one review thread, produced by both read paths. */
 interface NormalizedThread {
   readonly threadId?: string;
@@ -188,10 +192,26 @@ interface NormalizedThread {
   readonly resolved: boolean;
   readonly path?: string;
   readonly line: number | null;
-  /** Body of the first bot comment in the thread (carries the fingerprint markers). */
-  readonly botBody: string;
-  /** Bodies of the human replies, in thread order. */
-  readonly humanBodies: readonly string[];
+  /** All comments in thread order; `comments[0]` is the root comment. */
+  readonly comments: readonly NormalizedThreadComment[];
+}
+
+/** Normalizes GitHub logins so `bot[bot]`, `bot`, and case differences compare equal. */
+function normalizeLogin(login: string | null | undefined): string | undefined {
+  if (typeof login !== 'string') {
+    return undefined;
+  }
+  const normalized = login.trim().replace(/\[bot\]$/i, '').toLowerCase();
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+/** True only when the comment author matches the configured bot/app login. */
+function isBotAuthor(authorLogin: string | undefined, normalizedBotLogin: string | undefined): boolean {
+  return (
+    authorLogin !== undefined &&
+    normalizedBotLogin !== undefined &&
+    authorLogin === normalizedBotLogin
+  );
 }
 
 /** Returns the HTTP status carried by an error object, if any. */
@@ -219,18 +239,32 @@ function summarize(body: string, maxChars: number): string {
   return (firstLine ?? '').slice(0, maxChars);
 }
 
-/** Maps normalized threads to one `ExistingThread` per fingerprint found in the bot comment. */
-function toExistingThreads(threads: readonly NormalizedThread[]): ExistingThread[] {
+/**
+ * Maps normalized threads to one `ExistingThread` per fingerprint found in the bot root comment.
+ * The root must be authored by the configured bot and carry the hidden marker; replies are
+ * classified as human exclusively by authorship, never by markers in their bodies.
+ */
+function toExistingThreads(
+  threads: readonly NormalizedThread[],
+  normalizedBotLogin: string | undefined,
+): ExistingThread[] {
   const result: ExistingThread[] = [];
   for (const thread of threads) {
-    const markers = parseFindingMarkers(thread.botBody);
+    const root = thread.comments[0];
+    if (root === undefined || !isBotAuthor(root.authorLogin, normalizedBotLogin)) {
+      continue;
+    }
+    const markers = parseFindingMarkers(root.body);
     if (markers.length === 0) {
       continue;
     }
-    const lastHuman = thread.humanBodies[thread.humanBodies.length - 1];
+    const humanBodies = thread.comments
+      .filter((comment) => !isBotAuthor(comment.authorLogin, normalizedBotLogin))
+      .map((comment) => comment.body);
+    const lastHuman = humanBodies[humanBodies.length - 1];
     const developerReply =
       lastHuman === undefined ? undefined : sanitizeDeveloperReply(lastHuman, MAX_REPLY_CHARS);
-    const bodySummary = summarize(thread.botBody, MAX_SUMMARY_CHARS);
+    const bodySummary = summarize(root.body, MAX_SUMMARY_CHARS);
     for (const marker of markers) {
       result.push({
         fingerprint: marker.fingerprint,
@@ -275,11 +309,13 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
   private readonly client: GitHubClient;
   private readonly logger: Logger;
   private readonly botLogin: string | undefined;
+  private readonly normalizedBotLogin: string | undefined;
 
   constructor(options: GitHubProviderAdapterOptions) {
     this.client = options.client;
     this.logger = options.logger;
     this.botLogin = options.botLogin?.trim();
+    this.normalizedBotLogin = normalizeLogin(options.botLogin);
   }
 
   get canWrite(): boolean {
@@ -289,12 +325,12 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
   async readThreads(pr: PrRef): Promise<readonly ExistingThread[]> {
     try {
       const nodes = await this.fetchGraphqlThreads(pr);
-      return toExistingThreads(nodes.map(normalizeGraphqlThread));
+      return toExistingThreads(nodes.map(normalizeGraphqlThread), this.normalizedBotLogin);
     } catch (error) {
       this.logger.warn(
         `GraphQL review threads unavailable (status ${statusOf(error) ?? 'unknown'}); using REST fallback.`,
       );
-      return toExistingThreads(await this.fetchRestThreads(pr));
+      return toExistingThreads(await this.fetchRestThreads(pr), this.normalizedBotLogin);
     }
   }
 
@@ -444,8 +480,12 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
     if (this.botLogin === undefined || this.botLogin.length === 0) {
       return false;
     }
-    const author = review.user?.login?.trim();
-    return author !== undefined && author.toLowerCase() === this.botLogin.toLowerCase();
+    const author = normalizeLogin(review.user?.login);
+    return (
+      author !== undefined &&
+      this.normalizedBotLogin !== undefined &&
+      author === this.normalizedBotLogin
+    );
   }
 
   async readActiveChangesRequestedReview(pr: PrRef): Promise<ActiveBlockingReview | undefined> {
@@ -574,17 +614,16 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
         continue;
       }
       const replies = repliesByRoot.get(root.id) ?? [];
-      const botBody = isBotComment(root.body) ? root.body : undefined;
-      if (botBody === undefined) {
-        continue;
-      }
+      const toComment = (comment: RestReviewComment): NormalizedThreadComment => {
+        const authorLogin = normalizeLogin(comment.user?.login);
+        return { body: comment.body, ...(authorLogin !== undefined ? { authorLogin } : {}) };
+      };
       threads.push({
         commentId: root.id,
         resolved: false,
         ...(root.path !== undefined ? { path: root.path } : {}),
         line: root.line ?? root.original_line ?? null,
-        botBody,
-        humanBodies: replies.filter((reply) => !isBotComment(reply.body)).map((reply) => reply.body),
+        comments: [root, ...replies].map(toComment),
       });
     }
     return threads;
@@ -608,12 +647,17 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
   }
 }
 
-/** Maps a GraphQL thread node to the provider-neutral shape. */
+/** Maps a GraphQL thread node to the provider-neutral shape, preserving author logins. */
 function normalizeGraphqlThread(node: GqlThread): NormalizedThread {
-  const comments = node.comments.nodes;
-  const bot = comments.find((comment) => isBotComment(comment.body));
-  const humanBodies = comments.filter((comment) => !isBotComment(comment.body)).map((c) => c.body);
-  const commentId = bot?.databaseId;
+  const comments: NormalizedThreadComment[] = node.comments.nodes.map((comment) => {
+    const authorLogin = normalizeLogin(comment.author?.login);
+    return {
+      body: comment.body,
+      ...(authorLogin !== undefined ? { authorLogin } : {}),
+    };
+  });
+  const root = node.comments.nodes[0];
+  const commentId = root?.databaseId;
   const path = node.path ?? undefined;
   return {
     threadId: node.id,
@@ -622,7 +666,6 @@ function normalizeGraphqlThread(node: GqlThread): NormalizedThread {
     ...(path !== undefined ? { path } : {}),
     // GitHub returns line:null once later commits change the anchored lines; keep originalLine.
     line: node.line ?? node.originalLine ?? null,
-    botBody: bot?.body ?? '',
-    humanBodies,
+    comments,
   };
 }

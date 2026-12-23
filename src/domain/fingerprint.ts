@@ -3,9 +3,9 @@
  * `<!-- rca-finding: <fingerprint> -->` and `<!-- rca-summary -->`.
  * Zero I/O: no `@actions/*`, no `picomatch`, no HTTP.
  *
- * The hidden marker in the comment body is the single source of truth for
- * "bot vs. human". Author logins are never consulted, because they change
- * when the client runs under a different GitHub App identity.
+ * These helpers identify Red Alert anchors by the hidden marker in the comment body only.
+ * Platform adapters may additionally require the configured bot/app author login before
+ * trusting a thread root or classifying comments as bot-authored.
  */
 
 /** Name of the hidden finding anchor (`<!-- rca-finding: <fingerprint> -->`). */

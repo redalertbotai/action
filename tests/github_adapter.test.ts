@@ -8,6 +8,7 @@ import type { PrRef } from '../src/adapters/git_provider';
 import type { ExistingThread, ReviewPlan } from '../src/domain/models';
 
 const PR: PrRef = { owner: 'acme', repo: 'app', number: 7 };
+const BOT_LOGIN = 'red-alert-bot[bot]';
 
 const BOT_BODY = '**High** SQL injection\n<!-- rca-finding: fp-abc123 -->';
 const SUMMARY_BODY = 'Summary\n<!-- rca-summary -->';
@@ -107,14 +108,18 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           originalLine: 10,
           comments: {
             nodes: [
-              { databaseId: 501, body: BOT_BODY, author: { login: 'some-app' } },
+              { databaseId: 501, body: BOT_BODY, author: { login: BOT_LOGIN } },
               { databaseId: 502, body: 'False positive, sanitized input', author: { login: 'dev' } },
             ],
           },
         },
       ]),
     );
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
 
     const threads = await adapter.readThreads(PR);
 
@@ -144,13 +149,21 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           originalLine: 10,
           comments: {
             nodes: [
-              { databaseId: 601, body: '**High**\n<!-- rca-finding: fp-rule ruleId=SEC-SQLI -->', author: null },
+              {
+                databaseId: 601,
+                body: '**High**\n<!-- rca-finding: fp-rule ruleId=SEC-SQLI -->',
+                author: { login: BOT_LOGIN },
+              },
             ],
           },
         },
       ]),
     );
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
 
     const threads = await adapter.readThreads(PR);
 
@@ -169,11 +182,17 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           path: 'src/b.ts',
           line: null,
           originalLine: 42,
-          comments: { nodes: [{ databaseId: 9, body: BOT_BODY, author: null }] },
+          comments: {
+            nodes: [{ databaseId: 9, body: BOT_BODY, author: { login: BOT_LOGIN } }],
+          },
         },
       ]),
     );
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
 
     const [thread] = await adapter.readThreads(PR);
 
@@ -191,11 +210,17 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           path: null,
           line: null,
           originalLine: null,
-          comments: { nodes: [{ databaseId: null, body: BOT_BODY, author: null }] },
+          comments: {
+            nodes: [{ databaseId: null, body: BOT_BODY, author: { login: BOT_LOGIN } }],
+          },
         },
       ]),
     );
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
 
     const [thread] = await adapter.readThreads(PR);
 
@@ -205,7 +230,7 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
     expect(thread?.threadId).toBe('T3');
   });
 
-  it('identifies the bot by hidden marker, never by author login', async () => {
+  it('identifies bot threads by bot-authored root marker and ignores spoofed roots', async () => {
     const m = makeClient();
     m.graphql.mockResolvedValueOnce(
       graphqlPage([
@@ -217,8 +242,8 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           originalLine: 1,
           comments: {
             nodes: [
-              // Human-looking author without marker: not a bot thread.
-              { databaseId: 1, body: 'Please check this', author: { login: 'red-alert[bot]' } },
+              // Bot author but no marker: not a bot finding thread.
+              { databaseId: 1, body: 'Please check this', author: { login: BOT_LOGIN } },
             ],
           },
         },
@@ -230,18 +255,35 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           originalLine: 2,
           comments: {
             nodes: [
-              // Marker present, author is a human login: still a bot comment.
+              // Marker present, author is a human login: spoofed root ignored.
               { databaseId: 2, body: BOT_BODY, author: { login: 'developer' } },
+            ],
+          },
+        },
+        {
+          id: 'T6',
+          isResolved: false,
+          path: 'src/e.ts',
+          line: 3,
+          originalLine: 3,
+          comments: {
+            nodes: [
+              // Bot without the [bot] suffix still matches after login normalization.
+              { databaseId: 3, body: BOT_BODY, author: { login: 'Red-Alert-Bot' } },
             ],
           },
         },
       ]),
     );
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
 
     const threads = await adapter.readThreads(PR);
 
-    expect(threads.map((t) => t.threadId)).toEqual(['T5']);
+    expect(threads.map((t) => t.threadId)).toEqual(['T6']);
   });
 
   it('records RESOLVED status and sanitizes/truncates the latest developer reply to 4000 chars', async () => {
@@ -257,7 +299,7 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           originalLine: 10,
           comments: {
             nodes: [
-              { databaseId: 701, body: BOT_BODY, author: { login: 'red-alert[bot]' } },
+              { databaseId: 701, body: BOT_BODY, author: { login: BOT_LOGIN } },
               { databaseId: 702, body: 'First reply', author: { login: 'dev' } },
               { databaseId: 703, body: longReply, author: { login: 'dev' } },
             ],
@@ -265,7 +307,11 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
         },
       ]),
     );
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
 
     const [thread] = await adapter.readThreads(PR);
 
@@ -274,18 +320,59 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
     expect(thread?.developerReply?.startsWith('x')).toBe(true);
   });
 
+  it('extracts developerReply when the human reply includes a spoofed finding marker', async () => {
+    const m = makeClient();
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T-spoof-reply',
+          isResolved: false,
+          path: 'src/a.ts',
+          line: 10,
+          originalLine: 10,
+          comments: {
+            nodes: [
+              { databaseId: 751, body: BOT_BODY, author: { login: BOT_LOGIN } },
+              {
+                databaseId: 752,
+                body: 'We addressed this\n<!-- rca-finding: fake-fp ruleId=SEC-FAKE -->',
+                author: { login: 'developer' },
+              },
+            ],
+          },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const [thread] = await adapter.readThreads(PR);
+
+    expect(thread?.fingerprint).toBe('fp-abc123');
+    expect(thread?.resolved).toBe(false);
+    expect(thread?.developerReply).toBe('We addressed this');
+    expect(thread?.developerReply).not.toContain('rca-finding');
+  });
+
   it('follows pageInfo cursors until hasNextPage is false', async () => {
     const m = makeClient();
     m.graphql
       .mockResolvedValueOnce(graphqlPage([], true, 'CUR1'))
       .mockResolvedValueOnce(
         graphqlPage(
-          [{ id: 'T6', isResolved: false, path: 'x.ts', line: 3, originalLine: 3, comments: { nodes: [{ databaseId: 3, body: BOT_BODY, author: null }] } }],
+          [{ id: 'T7', isResolved: false, path: 'x.ts', line: 3, originalLine: 3, comments: { nodes: [{ databaseId: 3, body: BOT_BODY, author: { login: BOT_LOGIN } }] } }],
           false,
           null,
         ),
       );
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
 
     const threads = await adapter.readThreads(PR);
 
@@ -303,6 +390,7 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           {
             id: 800,
             body: BOT_BODY,
+            user: { login: BOT_LOGIN },
             path: 'src/a.ts',
             line: 10,
             original_line: 10,
@@ -311,6 +399,7 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
           {
             id: 801,
             body: 'Looks fine to me',
+            user: { login: 'dev' },
             path: 'src/a.ts',
             line: 10,
             original_line: 10,
@@ -321,7 +410,7 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
       return Promise.resolve([]);
     });
     const { logger, warn } = makeLogger();
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger });
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger, botLogin: BOT_LOGIN });
 
     const threads = await adapter.readThreads(PR);
 

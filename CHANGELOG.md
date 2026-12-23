@@ -19,7 +19,9 @@ All notable changes to this project are documented in this file. The format foll
 - Hardened guards: `review_requested`, thread markers and blocking-review discovery require the
   configured `bot-login` (matching reviewer/comment/review author), skipped events no longer
   emit `APPROVED` outputs, and automatic unlock is withheld while an unresolved thread carries a
-  developer reply (thread resolution acts as human confirmation).
+  developer reply (thread resolution acts as human confirmation). Thread comments are classified
+  by normalized author login (`[bot]` suffix removed), so human replies that quote
+  `<!-- rca-finding: ... -->` remain developer replies and cannot spoof bot-authored threads.
 - Optional `language` input (`auto` or BCP-47, max 16 chars, aligned with the API), plus PR/MR title and description
   propagation in the analysis payload (`pr_title` and `pr_description`, redacted and capped at
   4000 characters).
