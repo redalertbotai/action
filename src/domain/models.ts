@@ -104,6 +104,8 @@ export interface PublishOutcome {
     | 'not-allowed-resolve'
     | 'not-allowed-dismiss'
     | 'position-rejected';
+  /** Number of bot CHANGES_REQUESTED reviews dismissed during an APPROVE fallback. */
+  readonly dismissedReviews?: number;
 }
 
 /**

@@ -23,6 +23,9 @@ All notable changes to this project are documented in this file. The format foll
   `CHANGES_REQUESTED` is cleared by `unlock-mode: approved`/`dismiss`. Removed static defaults from
   `fail-on`/`min-severity-to-block` in `action.yml`; explicit local inputs combine as the strictest
   threshold, with `high` only as the final fallback.
+- When GitHub rejects an `APPROVE` review (`422`/approval restriction), the GitHub adapter now
+  dismisses every active bot `CHANGES_REQUESTED` review and retries publication as `COMMENT`,
+  unblocking PRs that use the default `GITHUB_TOKEN`.
 - Hardened guards: `review_requested`, thread markers and blocking-review discovery require the
   configured `bot-login` (matching reviewer/comment/review author), skipped events no longer
   emit `APPROVED` outputs, and automatic unlock is withheld while an unresolved thread carries a

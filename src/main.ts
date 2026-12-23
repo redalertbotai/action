@@ -878,6 +878,7 @@ async function publishToProvider(
   degraded: boolean;
   resolved: number;
   reason?: PublishOutcome['reason'] | undefined;
+  dismissedReviews?: number | undefined;
 }> {
   const warn = (error: unknown): void => {
     deps.warning(redactor.redact(errorText(error)));
@@ -889,6 +890,7 @@ async function publishToProvider(
   let posted = false;
   let degraded = false;
   let reason: PublishOutcome['reason'] | undefined;
+  let dismissedReviews: number | undefined;
   if (shouldPublish) {
     try {
       const outcome = await provider.publishReview(prRef, plan, {
@@ -898,6 +900,7 @@ async function publishToProvider(
       posted = outcome.posted;
       degraded = outcome.degraded;
       reason = outcome.reason;
+      dismissedReviews = outcome.dismissedReviews;
       if (outcome.degraded) {
         deps.warning(
           redactor.redact(`Review publication was degraded (${degradationDetail(outcome.reason)}).`),
@@ -919,7 +922,13 @@ async function publishToProvider(
     }
   }
 
-  return { posted, degraded, resolved, ...(reason !== undefined ? { reason } : {}) };
+  return {
+    posted,
+    degraded,
+    resolved,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(dismissedReviews !== undefined ? { dismissedReviews } : {}),
+  };
 }
 
 const ACTIVE_REVIEW_METHOD_ALIASES = [
@@ -981,7 +990,12 @@ async function applyBlockingUnlock(
   prRef: PrRef,
   mode: 'approved' | 'dismissed' | undefined,
   activeReview: ActiveBlockingReview | undefined,
-  publishOutcome: { posted: boolean; degraded: boolean; reason?: PublishOutcome['reason'] | undefined },
+  publishOutcome: {
+    posted: boolean;
+    degraded: boolean;
+    reason?: PublishOutcome['reason'] | undefined;
+    dismissedReviews?: number | undefined;
+  },
 ): Promise<'approved' | 'dismissed' | undefined> {
   if (mode === undefined) {
     return undefined;
@@ -991,6 +1005,14 @@ async function applyBlockingUnlock(
     (publishOutcome.degraded && publishOutcome.reason === 'not-allowed-approve');
   if (mode === 'approved' && !approveFailed) {
     return 'approved';
+  }
+  if (
+    mode === 'approved' &&
+    publishOutcome.degraded &&
+    publishOutcome.reason === 'not-allowed-approve' &&
+    (publishOutcome.dismissedReviews ?? 0) > 0
+  ) {
+    return 'dismissed';
   }
   if (activeReview === undefined || typeof provider.dismissReview !== 'function') {
     if (mode === 'approved') {
