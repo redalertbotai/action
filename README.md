@@ -92,6 +92,66 @@ job logs. Using `CI_JOB_TOKEN` requires `gitlab-auth: job-token` (GitLab 16.0+);
 `private-token` mode expects a Project or Group Access Token. The template sets `GIT_DEPTH: "0"`
 so the merge request base commit is available.
 
+## Review format
+
+Inline comments and out-of-diff (file-level) findings use a stable shape. When the analysis returns
+an `impact` for a finding, it is rendered as an `Impact: ...` line in the inline comment after the
+description and before the recommendation, and as a bullet in the out-of-diff section of the review
+body and summary. When `impact` is absent or empty, no `Impact:` line is added and the comment is
+unchanged. Finding text fields (title, description, recommendation and impact) are sanitized: control
+characters are stripped, backticks are neutralized, hidden HTML comment markers are removed, and
+long values are truncated to 1,000 characters.
+
+When the polling response includes an `analysisCoverage` block, the summary gains a compact
+`### Analysis coverage` section. Only safe counters, booleans, enums and short token lists are shown
+(paths, symbols, code content and advisory names are never included):
+
+- `Knowledge:` `enabled`/`degraded` flags, `queries`, `chunks`, `categories`, `checklists` and
+  `stackIds`.
+- `SCA:` `status`, `manifests`, dependencies `extracted`/`queried`, `observed`/`covered`/`uncovered`
+  ecosystems and the advisory database timestamp.
+- `Diagnostics:` candidates `parsed`/`dropped` and line ranges `adjusted`.
+
+The section also emits explicit warnings when knowledge coverage is degraded, when the SCA status is
+not `ok` (`degraded`, `disabled` or `skipped`), or when some ecosystems are uncovered. An absence of
+SCA findings does **not** guarantee complete dependency coverage. Lists are capped at 10 items
+(followed by `... +N more`). When there is no coverage block, the summary is unchanged.
+
+## Degraded publication (thread read unavailable)
+
+Before publishing, the action reads the existing review threads so it can deduplicate comments and
+resolve or unlock based on the real thread state. If that read fails, the action retries once, but
+only for transient failures (no HTTP status, `408`, `429` or `5xx`); authentication/permission
+(`401`/`403`) and not-found (`404`) failures are never retried.
+
+When the thread state remains unavailable, the action runs in **degraded mode**:
+
+- it does **not** post inline comments and does **not** resolve threads, dismiss reviews or approve;
+- it still updates the summary through the idempotent `<!-- rca-summary -->` path (the review body on
+  GitHub when a bot review already exists, otherwise the job step summary; the GitLab note on
+  GitLab), with the warning
+  `[THREAD_READ_UNAVAILABLE] Existing review threads could not be read; inline comments and thread
+  resolution were skipped.`;
+- the publication metrics table shows `Threads read | unavailable` and `Publication degraded | yes`;
+- the exit code and `fail-on` behavior are unchanged and still derive from the analysis findings.
+
+A successful read, including an empty list, keeps the normal flow.
+
+## Terminal analysis errors
+
+When the polling result is `FAILED`, a known, allowlisted `errorCode` is mapped to a fixed,
+actionable message (the raw API `message` and response body are never echoed or logged):
+
+| `errorCode` | Action error | What to do |
+| --- | --- | --- |
+| `MCP_RESPONSE_TRUNCATED` | `ANALYSIS_RESPONSE_TRUNCATED` | The analysis response was truncated. Reduce the diff/context scope and try again. |
+| `MCP_TIMEOUT`, `JOB_TIMEOUT` | `ANALYSIS_FAILED` | The analysis timed out. Reduce the diff/context scope and try again. |
+| `MCP_UNAVAILABLE`, `MCP_INVALID_RESPONSE`, `MCP_REJECTED` | `ANALYSIS_FAILED` | The analysis service was unavailable, returned an invalid response, or rejected the request; try again or review the inputs. |
+| `JOB_LOST`, `JOB_INTERRUPTED`, `INTERNAL_ERROR` | `ANALYSIS_FAILED` | The analysis job was lost/interrupted or failed internally; try again. |
+
+`LLM_OVERRIDE_REJECTED` keeps its existing specific error. An unknown or absent `errorCode` keeps the
+generic terminal-status error. These changes add no new inputs, outputs or environment variables.
+
 ## Inputs
 
 | Input | Required | Default | Description |

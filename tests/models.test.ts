@@ -3,14 +3,21 @@ import {
   computeHighestSeverity,
   rank,
   type AnalysisExistingThread,
+  type AnalysisFinding,
   type AnalysisRelatedContextItem,
   type AnalysisRequest,
+  type AnalysisResponse,
   type ContextRelation,
   type Finding,
   type RelatedContextItem,
   type Severity,
+  type ThreadReadResult,
 } from '../src/domain/models';
 import { ActionErrorCode } from '../src/domain/errors';
+import {
+  MAX_COVERAGE_LIST_ITEMS,
+  type AnalysisCoverage,
+} from '../src/domain/analysis_coverage';
 
 function finding(severity: Severity, active = true): Finding {
   return { fingerprint: `fp-${severity}-${String(active)}`, severity, title: 't', active };
@@ -146,5 +153,94 @@ describe('AnalysisRequest', () => {
 describe('ActionErrorCode.CONTEXT_BUDGET', () => {
   it('exists as a non-blocking diagnostic code', () => {
     expect(ActionErrorCode.CONTEXT_BUDGET).toBe('CONTEXT_BUDGET');
+  });
+});
+
+describe('Finding.impact (Fase 05)', () => {
+  it('stays valid without impact and keeps the same shape', () => {
+    const legacy: Finding = {
+      fingerprint: 'fp-1',
+      severity: 'HIGH',
+      title: 'SQL injection',
+      active: true,
+    };
+    expect('impact' in legacy).toBe(false);
+    expect(Object.keys(JSON.parse(JSON.stringify(legacy)) as Record<string, unknown>).sort()).toEqual(
+      ['active', 'fingerprint', 'severity', 'title'].sort(),
+    );
+  });
+
+  it('accepts an optional impact string', () => {
+    const withImpact: Finding = {
+      fingerprint: 'fp-2',
+      severity: 'CRITICAL',
+      title: 'RCE',
+      active: true,
+      impact: 'Attackers can execute arbitrary code.',
+    };
+    expect(withImpact.impact).toBe('Attackers can execute arbitrary code.');
+  });
+});
+
+describe('AnalysisFinding.impact (Fase 05)', () => {
+  it('accepts impact as string, null, or omitted', () => {
+    const base: AnalysisFinding = { fingerprint: 'fp-1', severity: 'LOW', title: 't' };
+    const withString: AnalysisFinding = { ...base, impact: 'some impact' };
+    const withNull: AnalysisFinding = { ...base, impact: null };
+    expect(base.impact).toBeUndefined();
+    expect(withString.impact).toBe('some impact');
+    expect(withNull.impact).toBeNull();
+  });
+});
+
+describe('AnalysisResponse.analysisCoverage (Fase 05)', () => {
+  it('compiles for a legacy response without coverage', () => {
+    const legacy: AnalysisResponse = { analysisUuid: 'uuid-1', status: 'COMPLETED' };
+    expect(legacy.analysisCoverage).toBeUndefined();
+  });
+
+  it('accepts an absent, null or partially populated coverage block', () => {
+    const base: AnalysisResponse = { analysisUuid: 'uuid-2', status: 'COMPLETED' };
+    const nullCoverage: AnalysisResponse = { ...base, analysisCoverage: null };
+    const partial: AnalysisCoverage = {
+      knowledge: {
+        enabled: true,
+        degraded: false,
+        queries: 3,
+        chunks: 12,
+        surfaceCategories: ['auth', 'input'],
+      },
+    };
+    const withCoverage: AnalysisResponse = { ...base, analysisCoverage: partial };
+    expect(nullCoverage.analysisCoverage).toBeNull();
+    expect(withCoverage.analysisCoverage?.knowledge?.queries).toBe(3);
+    expect(withCoverage.analysisCoverage?.sca).toBeUndefined();
+  });
+
+  it('exposes the MAX_COVERAGE_LIST_ITEMS constant', () => {
+    expect(MAX_COVERAGE_LIST_ITEMS).toBe(10);
+  });
+});
+
+describe('ThreadReadResult (Fase 05)', () => {
+  it('carries a thread list on success, including empty', () => {
+    const success: ThreadReadResult = { available: true, threads: [] };
+    expect(success.available).toBe(true);
+    if (success.available) {
+      expect(success.threads).toEqual([]);
+    }
+  });
+
+  it('carries a safe reason and optional status when unavailable', () => {
+    const unavailable: ThreadReadResult = {
+      available: false,
+      reason: 'forbidden',
+      status: 403,
+    };
+    expect(unavailable.available).toBe(false);
+    if (!unavailable.available) {
+      expect(unavailable.reason).toBe('forbidden');
+      expect(unavailable.status).toBe(403);
+    }
   });
 });

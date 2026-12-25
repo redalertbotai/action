@@ -5,6 +5,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { ActionError, ActionErrorCode } from '../domain/errors';
+import type { AnalysisCoverage } from '../domain/analysis_coverage';
+import { mapTerminalErrorCode } from '../domain/analysis_errors';
 import {
   computeHighestSeverity,
   type AnalysisFinding,
@@ -18,6 +20,7 @@ import {
   type Severity,
 } from '../domain/models';
 import { realClock, type Clock } from '../util/clock';
+import { parseAnalysisCoverage } from './analysis_coverage';
 
 /** Minimal transport contract; matches the global `fetch` signature. */
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
@@ -88,6 +91,8 @@ export interface AnalysisResult {
   readonly minSeverityToBlock?: FailOn;
   /** API-supplied blocking count, used when the response omits a severity threshold. */
   readonly blockingFindingsCount?: number;
+  /** Optional analysis coverage/diagnostics block (Fase 05); absent for legacy responses. */
+  readonly coverage?: AnalysisCoverage;
 }
 
 const FAIL_ON_VALUES: readonly FailOn[] = ['critical', 'high', 'medium', 'low', 'none'];
@@ -200,6 +205,7 @@ function toFinding(item: AnalysisFinding): Finding {
     ...(item.recommendation !== null && item.recommendation !== undefined
       ? { recommendation: item.recommendation }
       : {}),
+    ...(nonEmpty(item.impact) ? { impact: item.impact } : {}),
   };
 }
 
@@ -368,15 +374,25 @@ export class ApiClient {
   }
 
   private finish(response: AnalysisResponse): AnalysisResult {
+    // Preserved first: the BYOK rejection keeps its existing code regardless of `errorCode`.
     if (response.status === 'LLM_OVERRIDE_REJECTED') {
       throw new ActionError(
         ActionErrorCode.LLM_OVERRIDE_REJECTED,
         'The BYOK LLM override was rejected by the analysis service.',
       );
     }
+    if (response.status === 'FAILED') {
+      const mapping = mapTerminalErrorCode(response.errorCode);
+      if (mapping !== undefined) {
+        // Fixed, allowlisted message only; `response.message`/body are never echoed or logged.
+        this.logger.warn(`analysis failed (status=FAILED, errorCode=${response.errorCode ?? ''})`);
+        throw new ActionError(mapping.code, mapping.message);
+      }
+    }
     const findings = toFindings(response);
     const minSeverityToBlock = policyThresholdOf(response);
     const blockingFindingsCount = policyBlockingCountOf(response);
+    const coverage = parseAnalysisCoverage(response.analysisCoverage, this.logger);
     return {
       analysisUuid: response.analysisUuid,
       status: response.status,
@@ -384,6 +400,7 @@ export class ApiClient {
       highestSeverity: response.highestSeverity ?? computeHighestSeverity(findings),
       ...(minSeverityToBlock !== undefined ? { minSeverityToBlock } : {}),
       ...(blockingFindingsCount !== undefined ? { blockingFindingsCount } : {}),
+      ...(coverage !== undefined ? { coverage } : {}),
     };
   }
 

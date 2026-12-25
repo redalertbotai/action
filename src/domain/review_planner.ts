@@ -4,6 +4,7 @@
  * final review verdict. Zero I/O: no `@actions/*`, no `picomatch`, no HTTP, no clock.
  */
 
+import { MAX_FINDING_FIELD_CHARS, sanitizeFindingField } from './finding_text';
 import { REVIEW_SUMMARY_MARKER, formatFindingMarker } from './fingerprint';
 import {
   rank,
@@ -16,6 +17,12 @@ import {
   type ReviewPlan,
   type Severity,
 } from './models';
+
+/**
+ * Re-exported so reviewers of the rendered bodies (summary/out-of-diff rendering) share the exact
+ * truncation budget used inline and in the review body, keeping a single source of truth.
+ */
+export { MAX_FINDING_FIELD_CHARS };
 
 /** Input of {@link planReview}. */
 export interface PlannerInput {
@@ -35,8 +42,18 @@ export interface PlannerInput {
 /** Upper bound for the review body, kept well below GitHub's 65,536-character limit. */
 const MAX_REVIEW_BODY_CHARS = 59_000;
 
-/** Upper bound for a single finding description rendered in the review body. */
-const MAX_FIELD_CHARS = 1_000;
+/**
+ * Returns the sanitized `impact` text to render, or `undefined` when the finding has no impact or it
+ * is empty/whitespace-only after sanitization. Only `impact` follows this omission rule; defined but
+ * empty `description`/`recommendation` keep the legacy behavior of rendering a blank line.
+ */
+function sanitizedImpact(finding: Finding): string | undefined {
+  if (finding.impact === undefined) {
+    return undefined;
+  }
+  const sanitized = sanitizeFindingField(finding.impact);
+  return sanitized.trim().length === 0 ? undefined : sanitized;
+}
 
 /** Characters allowed in the analysis UUID footer; anything else is stripped. */
 const UUID_CHARSET = /[^A-Za-z0-9-]/g;
@@ -89,14 +106,22 @@ function resolveInlineTarget(
   return { path: file, line };
 }
 
-/** Builds the inline comment body: human-readable text followed by the hidden fingerprint anchor. */
+/**
+ * Builds the inline comment body: human-readable text followed by the hidden fingerprint anchor.
+ * Every text field goes through {@link sanitizeFindingField}; when `impact` sanitizes to a non-empty
+ * value it is rendered between the description and the recommendation.
+ */
 function buildInlineBody(finding: Finding): string {
-  const lines = [`**[${finding.severity}] ${finding.title}**`];
+  const lines = [`**[${finding.severity}] ${sanitizeFindingField(finding.title)}**`];
   if (finding.description !== undefined) {
-    lines.push('', truncate(finding.description, MAX_FIELD_CHARS));
+    lines.push('', sanitizeFindingField(finding.description));
+  }
+  const impact = sanitizedImpact(finding);
+  if (impact !== undefined) {
+    lines.push('', `Impact: ${impact}`);
   }
   if (finding.recommendation !== undefined) {
-    lines.push('', `Recommendation: ${truncate(finding.recommendation, MAX_FIELD_CHARS)}`);
+    lines.push('', `Recommendation: ${sanitizeFindingField(finding.recommendation)}`);
   }
   lines.push('', formatFindingMarker(finding.fingerprint, finding.ruleId));
   return lines.join('\n');
@@ -234,14 +259,21 @@ export function buildReviewBody(findings: readonly Finding[], summaryUuid?: stri
   for (const finding of uniqueByFingerprint(findings)) {
     const location =
       finding.file === undefined ? '' : ` (\`${finding.file}${finding.line === undefined ? '' : `:${finding.line}`}\`)`;
-    const parts = [`- **[${finding.severity}] ${finding.title}**${location}`];
+    const parts = [
+      `- **[${finding.severity}] ${sanitizeFindingField(finding.title)}**${location}`,
+    ];
     if (finding.description !== undefined) {
-      parts.push(`  ${truncate(finding.description, MAX_FIELD_CHARS)}`);
+      parts.push(`  ${sanitizeFindingField(finding.description)}`);
     }
     if (finding.recommendation !== undefined) {
-      parts.push(`  Recommendation: ${truncate(finding.recommendation, MAX_FIELD_CHARS)}`);
+      parts.push(`  Recommendation: ${sanitizeFindingField(finding.recommendation)}`);
     }
     parts.push(`  ${formatFindingMarker(finding.fingerprint, finding.ruleId)}`);
+    // `Impact:` is appended after the hidden marker; empty/blank impact leaves the body unchanged.
+    const impact = sanitizedImpact(finding);
+    if (impact !== undefined) {
+      parts.push(`  Impact: ${impact}`);
+    }
     const section = parts.join('\n');
 
     const cost = section.length + 1;
@@ -258,9 +290,4 @@ export function buildReviewBody(findings: readonly Finding[], summaryUuid?: stri
     body += `\n\n_${omitted} additional finding(s) omitted to keep this review within size limits._`;
   }
   return body + footer;
-}
-
-/** Truncates `text` to `max` characters, appending an ellipsis marker when cut. */
-function truncate(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max - 3)}...`;
 }

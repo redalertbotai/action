@@ -3,6 +3,8 @@
  * Zero I/O: this file must not import `@actions/*`, `picomatch` or any HTTP module.
  */
 
+import type { AnalysisCoverage } from './analysis_coverage';
+
 /** Severity levels reported by the Red Alert Bot API, ordered from lowest to highest. */
 export type Severity = 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
@@ -42,6 +44,8 @@ export interface Finding {
   readonly description?: string;
   /** Suggested remediation. */
   readonly recommendation?: string;
+  /** Optional impact statement returned by the analysis service (Fase 05). */
+  readonly impact?: string;
 }
 
 /** An existing review thread read from the PR; `toAnalysisThreads` maps it to the API wire shape. */
@@ -62,6 +66,32 @@ export interface ExistingThread {
   /** Latest human (non-bot) reply, if any. */
   readonly developerReply?: string;
 }
+
+/**
+ * Why a thread read could not be completed. Mapped from `ThreadReadError` by the resilient reader.
+ * - `transient-unavailable`: retryable failure (no status, 408, 429 or 5xx) after retries.
+ * - `forbidden`: 401/403, not retried.
+ * - `not-found`: 404, not retried.
+ * - `read-failed`: any other non-retryable failure.
+ */
+export type ThreadReadUnavailableReason =
+  | 'transient-unavailable'
+  | 'forbidden'
+  | 'not-found'
+  | 'read-failed';
+
+/**
+ * Discriminated result of reading prior review threads.
+ * Success carries the (possibly empty) thread list; unavailability carries a safe reason and an
+ * optional HTTP status, never a raw error body or message.
+ */
+export type ThreadReadResult =
+  | { readonly available: true; readonly threads: readonly ExistingThread[] }
+  | {
+      readonly available: false;
+      readonly reason: ThreadReadUnavailableReason;
+      readonly status?: number;
+    };
 
 /** An inline review comment anchored to a line of the new file (RIGHT side of the diff). */
 export interface InlineComment {
@@ -333,6 +363,7 @@ export interface AnalysisFinding {
   readonly title: string;
   readonly description?: string | null;
   readonly recommendation?: string | null;
+  readonly impact?: string | null;
   readonly status?: FindingStatus;
 }
 
@@ -357,4 +388,6 @@ export interface AnalysisResponse {
   readonly durationMs?: number | null;
   readonly createdAt?: string | null;
   readonly completedAt?: string | null;
+  /** Optional coverage/diagnostics block (Fase 05); absent or `null` keeps legacy behavior. */
+  readonly analysisCoverage?: AnalysisCoverage | null;
 }

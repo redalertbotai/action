@@ -8,7 +8,7 @@
  * tokens, request bodies, note bodies or URL credentials.
  */
 import type { FetchLike, Logger } from '../client/api_client';
-import { ActionError, ActionErrorCode } from '../domain/errors';
+import { ActionError, ActionErrorCode, ThreadReadError } from '../domain/errors';
 import {
   formatFindingMarker,
   isBotComment,
@@ -313,7 +313,9 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
         path: this.discussionsPath(pr, `?per_page=${this.perPage}&page=${page}`),
       });
       if (result.status !== 200) {
-        throw new ActionError(ActionErrorCode.VALIDATION, 'gitlab: unexpected status reading discussions');
+        // Safe failure: carries only the HTTP status so the resilient reader can classify
+        // retry/permission. Parse errors below stay `ActionError(VALIDATION)` (not retryable).
+        throw new ThreadReadError(result.status);
       }
       const items = this.parseDiscussions(result.body);
       discussions.push(...items);

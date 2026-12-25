@@ -456,3 +456,204 @@ describe('ApiClient.analyze', () => {
     expect(logged).not.toContain('diff content');
   });
 });
+
+/** Runs an analysis against a fixed terminal body and returns the rejection reason. */
+async function analyzeTerminal(body: Record<string, unknown>): Promise<unknown> {
+  const { clock } = makeVirtualClock();
+  const { fetch } = makeFetch([json(200, { analysisUuid: 'uuid-t', status: 'COMPLETED', ...body })]);
+  return makeClient(fetch, clock).analyze(request).then(
+    (value) => value,
+    (error: unknown) => error,
+  );
+}
+
+/** Captures every log line produced while running one analysis fixture. */
+async function loggedFor(body: Record<string, unknown>): Promise<string> {
+  const info = vi.fn();
+  const warn = vi.fn();
+  const { clock } = makeVirtualClock();
+  const { fetch } = makeFetch([json(200, { analysisUuid: 'uuid-log', status: 'COMPLETED', ...body })]);
+  const client = new ApiClient({
+    baseUrl: 'https://api.redalertbot.ai',
+    apiKey: 'test-saas-key',
+    fetch,
+    clock,
+    logger: { info, warn },
+    maxDiffChars: 400_000,
+    maxContextChars: 100_000,
+  });
+  await client.analyze(request).catch(() => undefined);
+  return [...info.mock.calls, ...warn.mock.calls].flat().join(' ');
+}
+
+describe('ApiClient.analyze: impact', () => {
+  it('maps a non-empty items[].impact into Finding.impact', async () => {
+    const result = await analyzeTerminal({
+      resultAvailable: true,
+      items: [
+        {
+          fingerprint: 'f-impact',
+          severity: 'HIGH',
+          title: 't',
+          status: 'OPEN',
+          impact: '  Data exfiltration risk  ',
+        },
+      ],
+    });
+    expect(result).toMatchObject({ findings: [{ fingerprint: 'f-impact', impact: '  Data exfiltration risk  ' }] });
+  });
+
+  it.each([
+    ['absent', {}],
+    ['null', { impact: null }],
+    ['empty', { impact: '' }],
+    ['whitespace', { impact: '   ' }],
+  ])('omits the impact property when %s (legacy shape preserved)', async (_label, extra) => {
+    const result = await analyzeTerminal({
+      resultAvailable: true,
+      items: [{ fingerprint: 'f-legacy', severity: 'LOW', title: 't', status: 'OPEN', ...extra }],
+    });
+    const finding = result && typeof result === 'object' ? (result as { findings?: unknown[] }).findings?.[0] : undefined;
+    expect(finding).toEqual({
+      fingerprint: 'f-legacy',
+      severity: 'LOW',
+      title: 't',
+      active: true,
+    });
+    expect(finding).not.toHaveProperty('impact');
+  });
+});
+
+describe('ApiClient.analyze: analysisCoverage', () => {
+  it('parses a complete coverage block into result.coverage', async () => {
+    const result = await analyzeTerminal({
+      resultAvailable: true,
+      items: [],
+      analysisCoverage: {
+        knowledge: {
+          enabled: true,
+          degraded: false,
+          queries: 3,
+          chunks: 12,
+          surfaceCategories: ['auth', 'http'],
+          checklists: { contexts: 2, stackItems: 5, stackIds: ['spring', 'react'] },
+        },
+        sca: {
+          status: 'ok',
+          manifests: 2,
+          dependenciesExtracted: 40,
+          dependenciesQueried: 38,
+          advisoryDbIngestedAt: '2026-01-01T00:00:00Z'.slice(0, 20),
+          coveredEcosystems: ['npm'],
+          observedEcosystems: ['npm'],
+          uncoveredEcosystems: [],
+        },
+        diagnostics: { candidatesParsed: 10, candidatesDropped: 1, lineRangesAdjusted: 2 },
+      },
+    });
+    expect(result).toMatchObject({
+      coverage: {
+        knowledge: {
+          enabled: true,
+          degraded: false,
+          queries: 3,
+          chunks: 12,
+          surfaceCategories: ['auth', 'http'],
+        },
+        sca: { status: 'ok', manifests: 2, dependenciesExtracted: 40, dependenciesQueried: 38 },
+        diagnostics: { candidatesParsed: 10, candidatesDropped: 1, lineRangesAdjusted: 2 },
+      },
+    });
+  });
+
+  it.each([['absent', {}], ['null', { analysisCoverage: null }]])(
+    'omits coverage and emits no warning when %s (legacy response)',
+    async (_label, extra) => {
+      const result = await analyzeTerminal({ resultAvailable: true, items: [], ...extra });
+      expect(result).not.toHaveProperty('coverage');
+      const logged = await loggedFor({ resultAvailable: true, items: [], ...extra });
+      expect(logged).not.toContain('analysis coverage ignored');
+    },
+  );
+
+  it('ignores a malformed coverage block with a safe warning without failing the analysis', async () => {
+    const result = await analyzeTerminal({
+      resultAvailable: true,
+      items: [],
+      analysisCoverage: 'not-an-object-leak',
+    });
+    expect(result).toMatchObject({ findings: [] });
+    expect(result).not.toHaveProperty('coverage');
+    const logged = await loggedFor({
+      resultAvailable: true,
+      items: [],
+      analysisCoverage: 'not-an-object-leak',
+    });
+    expect(logged).toContain('analysis coverage ignored: malformed block');
+    expect(logged).not.toContain('not-an-object-leak');
+  });
+});
+
+describe('ApiClient.analyze: terminal errorCode', () => {
+  it.each([
+    ['MCP_RESPONSE_TRUNCATED', ActionErrorCode.ANALYSIS_RESPONSE_TRUNCATED],
+    ['MCP_TIMEOUT', ActionErrorCode.ANALYSIS_FAILED],
+    ['JOB_TIMEOUT', ActionErrorCode.ANALYSIS_FAILED],
+    ['MCP_UNAVAILABLE', ActionErrorCode.ANALYSIS_FAILED],
+    ['MCP_INVALID_RESPONSE', ActionErrorCode.ANALYSIS_FAILED],
+    ['MCP_REJECTED', ActionErrorCode.ANALYSIS_FAILED],
+    ['JOB_LOST', ActionErrorCode.ANALYSIS_FAILED],
+    ['JOB_INTERRUPTED', ActionErrorCode.ANALYSIS_FAILED],
+    ['INTERNAL_ERROR', ActionErrorCode.ANALYSIS_FAILED],
+  ])('maps FAILED + %s to %s without echoing the API message', async (errorCode, code) => {
+    const leaked = 'raw-api-message test-saas-key body-content';
+    const result = await analyzeTerminal({ status: 'FAILED', errorCode, message: leaked, items: [] });
+    expect(result).toBeInstanceOf(ActionError);
+    const error = result as ActionError;
+    expect(error.code).toBe(code);
+    expect(error.message).not.toContain('raw-api-message');
+    expect(error.message).not.toContain('test-saas-key');
+    expect(error.message).not.toContain('body-content');
+
+    const logged = await loggedFor({ status: 'FAILED', errorCode, message: leaked, items: [] });
+    expect(logged).not.toContain('raw-api-message');
+    expect(logged).not.toContain('body-content');
+    expect(logged).not.toContain('test-saas-key');
+  });
+
+  it('uses the fixed truncation message for MCP_RESPONSE_TRUNCATED', async () => {
+    const result = await analyzeTerminal({ status: 'FAILED', errorCode: 'MCP_RESPONSE_TRUNCATED' });
+    expect((result as ActionError).message).toBe(
+      'Analysis response was truncated. Reduce the diff/context scope and try again.',
+    );
+  });
+
+  it.each([
+    ['unknown', { status: 'FAILED', errorCode: 'SOMETHING_NEW' }],
+    ['absent', { status: 'FAILED' }],
+    ['null', { status: 'FAILED', errorCode: null }],
+  ])('returns the result without throwing for a %s errorCode', async (_label, body) => {
+    const result = await analyzeTerminal({ ...body, resultAvailable: true, items: [] });
+    expect(result).not.toBeInstanceOf(ActionError);
+    expect(result).toMatchObject({ status: 'FAILED', findings: [] });
+  });
+
+  it('preserves LLM_OVERRIDE_REJECTED even when an errorCode is present', async () => {
+    const result = await analyzeTerminal({
+      status: 'LLM_OVERRIDE_REJECTED',
+      errorCode: 'MCP_RESPONSE_TRUNCATED',
+    });
+    expect((result as ActionError).code).toBe(ActionErrorCode.LLM_OVERRIDE_REJECTED);
+  });
+
+  it('leaves COMPLETED unchanged when no coverage/errorCode is present', async () => {
+    const result = await analyzeTerminal({ resultAvailable: true, items: [] });
+    expect(result).toEqual({
+      analysisUuid: 'uuid-t',
+      status: 'COMPLETED',
+      findings: [],
+      highestSeverity: 'NONE',
+    });
+  });
+});
+

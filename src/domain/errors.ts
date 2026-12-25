@@ -19,6 +19,15 @@ export enum ActionErrorCode {
   API_TRANSIENT_EXHAUSTED = 'API_TRANSIENT_EXHAUSTED',
   POLLING_DEADLINE = 'POLLING_DEADLINE',
   ANALYSIS_RESULT_UNAVAILABLE = 'ANALYSIS_RESULT_UNAVAILABLE',
+  /** Terminal analysis failure mapped from a known `errorCode` (Fase 05). */
+  ANALYSIS_FAILED = 'ANALYSIS_FAILED',
+  /** Terminal analysis failure caused by a truncated response (e.g. `MCP_RESPONSE_TRUNCATED`). */
+  ANALYSIS_RESPONSE_TRUNCATED = 'ANALYSIS_RESPONSE_TRUNCATED',
+  /**
+   * Non-blocking diagnostic: existing review threads could not be read, so inline comments and
+   * thread resolution were skipped. Never used with `setFailed` on its own.
+   */
+  THREAD_READ_UNAVAILABLE = 'THREAD_READ_UNAVAILABLE',
 }
 
 /** Error with a stable, classified `code`. The message is kept safe for logs by callers. */
@@ -29,5 +38,21 @@ export class ActionError extends Error {
     super(message);
     this.name = 'ActionError';
     this.code = code;
+  }
+}
+
+/**
+ * Failure while reading existing review threads.
+ * Carries only a safe HTTP status (when known) and a retryability flag; never a raw error body,
+ * headers, login or token. `undefined` status is treated as transient (network/timeout).
+ */
+export class ThreadReadError extends Error {
+  readonly status: number | undefined;
+  readonly retryable: boolean;
+  constructor(status?: number) {
+    super(status === undefined ? 'Thread read failed.' : `Thread read failed (status ${status}).`);
+    this.name = 'ThreadReadError';
+    this.status = status;
+    this.retryable = status === undefined || status === 408 || status === 429 || status >= 500;
   }
 }
