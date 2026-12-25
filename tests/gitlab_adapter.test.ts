@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { GitLabProviderAdapter } from '../src/adapters/gitlab_adapter.js';
 import type { FetchLike, Logger } from '../src/client/api_client.js';
-import { ActionError, ActionErrorCode } from '../src/domain/errors.js';
+import { ActionError, ActionErrorCode, ThreadReadError } from '../src/domain/errors.js';
 import type {
   ExistingThread,
   InlineComment,
@@ -156,6 +156,42 @@ describe('GitLabProviderAdapter.readThreads', () => {
 
     const capLogged = logger.info.mock.calls.some((args) => String(args[0]).includes('page cap reached'));
     expect(capLogged).toBe(true);
+  });
+
+  it('returns an empty list when there are no discussions', async () => {
+    const { fetch } = routedFetch(() => response(200, '[]', { 'X-Next-Page': '' }));
+    const { adapter } = makeAdapter(fetch);
+
+    await expect(adapter.readThreads(pr)).resolves.toEqual([]);
+  });
+
+  it.each([
+    [401, false],
+    [403, false],
+    [404, false],
+    [500, true],
+    [503, true],
+  ])('throws ThreadReadError for a %i discussions response (retryable=%s)', async (status, retryable) => {
+    const { fetch } = routedFetch(() => response(status, 'token-and-body-secret'));
+    const { adapter } = makeAdapter(fetch);
+
+    const error: unknown = await adapter.readThreads(pr).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ThreadReadError);
+    expect(error).toMatchObject({ status, retryable });
+    expect((error as Error).message).toBe(`Thread read failed (status ${status}).`);
+    expect((error as Error).message).not.toContain('secret');
+  });
+
+  it('keeps ActionError(VALIDATION) for an invalid discussions payload', async () => {
+    const { fetch } = routedFetch(() => response(200, '{"not":"an array"}', { 'X-Next-Page': '' }));
+    const { adapter } = makeAdapter(fetch);
+
+    const promise = adapter.readThreads(pr);
+    await expect(promise).rejects.toBeInstanceOf(ActionError);
+    await expect(promise).rejects.not.toBeInstanceOf(ThreadReadError);
+    await expect(promise).rejects.toMatchObject({ code: ActionErrorCode.VALIDATION });
+    await expect(promise).rejects.not.toThrow(/not.*array/);
   });
 });
 

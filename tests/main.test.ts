@@ -32,6 +32,7 @@ import type {
 } from '../src/domain/models';
 import type { FetchLike } from '../src/client/api_client';
 import type { Clock } from '../src/util/clock';
+import { ThreadReadError } from '../src/domain/errors';
 import { InMemoryWorkspaceReader, type WorkspaceReader } from '../src/context/workspace_reader';
 
 const SAAS_KEY = 'saas-secret-key-123';
@@ -117,9 +118,15 @@ function makeGitProvider(
     summaryInReview?: boolean;
     activeBlockingReview?: { readonly reviewId: number };
     dismissOutcome?: PublishOutcome;
+    /** When set, `readThreads` rejects with this error instead of resolving threads. */
+    readThreadsError?: Error;
   } = {},
 ): FakeGitProvider {
-  const readThreads = vi.fn(() => Promise.resolve(options.threads ?? []));
+  const readThreads = vi.fn(() =>
+    options.readThreadsError !== undefined
+      ? Promise.reject(options.readThreadsError)
+      : Promise.resolve(options.threads ?? []),
+  );
   const publishReview = vi.fn(() =>
     Promise.resolve(options.publishOutcome ?? { posted: true, degraded: false }),
   );
@@ -519,6 +526,44 @@ describe('runAction', () => {
     expect(outcome.kind).toBe('error');
     expect(failures[0]).toContain('FAILED');
     expect(outputs['review-decision']).toBeUndefined();
+  });
+
+  it('maps a known terminal errorCode to a fixed error without echoing the API message', async () => {
+    const rawMessage = 'RAW_API_MESSAGE_SHOULD_NOT_LEAK_ghp_deadbeef';
+    const { deps, outputs, failures } = makeDeps({
+      fetchBody: {
+        analysisUuid: 'uuid-truncated',
+        status: 'FAILED',
+        errorCode: 'MCP_RESPONSE_TRUNCATED',
+        message: rawMessage,
+      },
+    });
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(failures[0]).toContain('[ANALYSIS_RESPONSE_TRUNCATED]');
+    expect(failures[0]).toContain('Analysis response was truncated');
+    expect(failures[0]).not.toContain('RAW_API_MESSAGE');
+    expect(failures[0]).not.toContain('deadbeef');
+    expect(outputs['review-decision']).toBeUndefined();
+  });
+
+  it('keeps the generic error for an unknown terminal errorCode without echoing the API message', async () => {
+    const rawMessage = 'RAW_API_MESSAGE_SHOULD_NOT_LEAK';
+    const { deps, failures } = makeDeps({
+      fetchBody: {
+        analysisUuid: 'uuid-unknown-error',
+        status: 'FAILED',
+        errorCode: 'SOME_FUTURE_CODE',
+        message: rawMessage,
+      },
+    });
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(failures[0]).toContain('[VALIDATION]');
+    expect(failures[0]).toContain('FAILED');
+    expect(failures[0]).not.toContain('RAW_API_MESSAGE');
   });
 
   it('sends existingThreads to the API before analyzing', async () => {
@@ -1136,6 +1181,223 @@ describe('runAction', () => {
     expect(md).toContain('| Threads read | 1 |');
     expect(md).toContain('| Inline comments posted | 1 |');
     expect(md).toContain('| Threads resolved | 1 |');
+  });
+
+  it('renders analysis coverage in the step summary when the response carries it', async () => {
+    const git = makeGitProvider();
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: {
+        analysisUuid: 'uuid-coverage',
+        status: 'COMPLETED',
+        findings: [],
+        analysisCoverage: {
+          knowledge: {
+            enabled: true,
+            degraded: true,
+            queries: 3,
+            chunks: 12,
+            surfaceCategories: ['auth', 'api'],
+            checklists: { contexts: 2, stackItems: 5, stackIds: ['node'] },
+          },
+          diagnostics: { candidatesParsed: 9, candidatesDropped: 1, lineRangesAdjusted: 2 },
+        },
+      },
+    });
+
+    await runAction(deps);
+
+    const md = summaries.join('\n');
+    expect(md).toContain('### Analysis coverage');
+    expect(md).toContain('Knowledge: enabled=true, degraded=true');
+  });
+
+  it('omits the analysis coverage section when the response has none', async () => {
+    const git = makeGitProvider();
+    const { deps, summaries } = makeDeps({ gitProvider: git.provider });
+
+    await runAction(deps);
+
+    expect(summaries.join('\n')).not.toContain('### Analysis coverage');
+  });
+
+  it('renders impact in inline comments and out-of-diff findings when present', async () => {
+    const git = makeGitProvider();
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: {
+        analysisUuid: 'uuid-impact',
+        status: 'COMPLETED',
+        findings: [
+          {
+            fingerprint: 'fp-inline',
+            severity: 'HIGH',
+            file: 'src/app.ts',
+            line: 2,
+            title: 'Inline finding',
+            description: 'Desc',
+            recommendation: 'Fix it',
+            impact: 'Data exposure for all users',
+            active: true,
+          },
+          {
+            fingerprint: 'fp-out',
+            severity: 'MEDIUM',
+            file: 'src/missing.ts',
+            line: 1,
+            title: 'Out-of-diff finding',
+            impact: 'Availability risk',
+            active: true,
+          },
+        ],
+      },
+    });
+
+    await runAction(deps);
+
+    const plan = git.publishReview.mock.calls[0]?.[1] as ReviewPlan;
+    const inline = plan.inlineComments[0]?.body ?? '';
+    expect(inline).toContain('Impact: Data exposure for all users');
+    expect(inline.indexOf('Impact:')).toBeGreaterThan(inline.indexOf('Desc'));
+    expect(inline.indexOf('Impact:')).toBeLessThan(inline.indexOf('Fix it'));
+    const outOfDiff = plan.outOfDiffFindings.find((f) => f.fingerprint === 'fp-out');
+    expect(outOfDiff?.impact).toBe('Availability risk');
+    expect(summaries.join('\n')).toContain('Impact: Availability risk');
+  });
+});
+
+describe('degraded thread read mode', () => {
+  const THREAD_WARNING_FRAGMENT = '[THREAD_READ_UNAVAILABLE]** Existing review threads could not be read';
+
+  it('skips inline/resolve/dismiss/active-review writes and degrades the summary on a 403', async () => {
+    const git = makeGitProvider({
+      readThreadsError: new ThreadReadError(403),
+      activeBlockingReview: { reviewId: 99 },
+    });
+    const { deps, outputs, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-deg-403', status: 'COMPLETED', findings: [HIGH_FINDING] },
+      getInput: (name) =>
+        name === 'auto-approve-when-clean' ? 'true' : (INPUTS[name] ?? ''),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: true, highestSeverity: 'HIGH' });
+    expect(git.readThreads).toHaveBeenCalledTimes(1);
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.resolveThread).not.toHaveBeenCalled();
+    expect(git.readActiveChangesRequestedReview).not.toHaveBeenCalled();
+    expect(git.dismissReview).not.toHaveBeenCalled();
+    expect(git.upsertSummary).toHaveBeenCalledTimes(1);
+    const md = summaries.join('\n');
+    expect(md).toContain(THREAD_WARNING_FRAGMENT);
+    expect(md).toContain('| Threads read | unavailable |');
+    expect(md).toContain('| Publication degraded | yes |');
+    expect(md).not.toContain('Blocking review unlocked');
+    expect(deps.warning).toHaveBeenCalledWith(expect.stringContaining('[THREAD_READ_UNAVAILABLE]'));
+    expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
+  });
+
+  it('retries once on a transient 503 then degrades; auto-approve-when-clean never publishes', async () => {
+    const git = makeGitProvider({ readThreadsError: new ThreadReadError(503) });
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-deg-503', status: 'COMPLETED', findings: [] },
+      getInput: (name) =>
+        name === 'auto-approve-when-clean' ? 'true' : (INPUTS[name] ?? ''),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false });
+    expect(git.readThreads).toHaveBeenCalledTimes(2);
+    expect(git.publishReview).not.toHaveBeenCalled();
+    expect(git.readActiveChangesRequestedReview).not.toHaveBeenCalled();
+    expect(git.dismissReview).not.toHaveBeenCalled();
+    const md = summaries.join('\n');
+    expect(md).toContain(THREAD_WARNING_FRAGMENT);
+    expect(md).toContain('| Threads read | unavailable |');
+  });
+
+  it('updates only the step summary when the provider cannot write', async () => {
+    const git = makeGitProvider({ readThreadsError: new ThreadReadError(403), canWrite: false });
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-deg-nowrite', status: 'COMPLETED', findings: [] },
+    });
+
+    await runAction(deps);
+
+    expect(git.upsertSummary).not.toHaveBeenCalled();
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]).toContain(THREAD_WARNING_FRAGMENT);
+  });
+
+  it('does not fail on non-blocking findings while degraded', async () => {
+    const low = { ...HIGH_FINDING, severity: 'LOW' as const };
+    const git = makeGitProvider({ readThreadsError: new ThreadReadError(403) });
+    const { deps, failures, outputs } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-deg-low', status: 'COMPLETED', findings: [low] },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false, highestSeverity: 'LOW' });
+    expect(failures).toHaveLength(0);
+    expect(outputs['review-decision']).toBe('COMMENTED');
+  });
+
+  it('keeps the normal flow with no degradation warning when threads read as an empty list', async () => {
+    const git = makeGitProvider({ threads: [] });
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-empty-ok', status: 'COMPLETED', findings: [HIGH_FINDING] },
+    });
+
+    await runAction(deps);
+
+    expect(git.readThreads).toHaveBeenCalledTimes(1);
+    expect(git.publishReview).toHaveBeenCalledTimes(1);
+    const md = summaries.join('\n');
+    expect(md).not.toContain('[THREAD_READ_UNAVAILABLE]');
+    expect(md).toContain('| Threads read | 0 |');
+  });
+
+  it('never leaks secrets, thread replies or diff content while degraded', async () => {
+    const reply = 'Developer reply secret text';
+    const git = makeGitProvider({
+      threads: [
+        {
+          fingerprint: 'fp-x',
+          resolved: false,
+          bodySummary: 'Prior',
+          developerReply: reply,
+        },
+      ],
+      readThreadsError: new ThreadReadError(403),
+    });
+    const warnings: string[] = [];
+    const infos: string[] = [];
+    const { deps, summaries, failures } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: { analysisUuid: 'uuid-priv', status: 'COMPLETED', findings: [HIGH_FINDING] },
+      warning: (message: string) => {
+        warnings.push(message);
+      },
+      info: (message: string) => {
+        infos.push(message);
+      },
+    });
+
+    await runAction(deps);
+
+    const logs = [...warnings, ...infos, ...summaries, ...failures].join('\n');
+    expect(logs).not.toContain(SAAS_KEY);
+    expect(logs).not.toContain(GH_TOKEN);
+    expect(logs).not.toContain(reply);
+    expect(logs).not.toContain('const b = 2;');
   });
 });
 

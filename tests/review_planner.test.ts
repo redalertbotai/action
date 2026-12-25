@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildReviewBody, planReview, type PlannerInput } from '../src/domain/review_planner';
+import { MAX_FINDING_FIELD_CHARS, sanitizeFindingField } from '../src/domain/finding_text';
 import type { DiffFile, ExistingThread, Finding } from '../src/domain/models';
 
 function diffFile(path: string, validNewLines: readonly number[]): DiffFile {
@@ -322,5 +323,202 @@ describe('planReview overflow', () => {
     expect(plan.inlineComments).toEqual([]);
     expect(plan.outOfDiffFindings.map((f) => f.fingerprint)).toEqual(['fp-over']);
     expect(plan.hasChanges).toBe(false);
+  });
+});
+
+/** Returns the single inline body planReview produces for `f`. */
+function inlineBody(f: Finding): string {
+  const plan = planReview(baseInput({ findings: [f] }));
+  const [comment] = plan.inlineComments;
+  if (comment === undefined) {
+    throw new Error('expected an inline comment');
+  }
+  return comment.body;
+}
+
+describe('buildInlineBody impact', () => {
+  it('renders Impact between the description and the recommendation', () => {
+    const body = inlineBody(
+      finding({
+        fingerprint: 'fp-1',
+        description: 'Unsanitized input reaches the query builder',
+        impact: 'Remote attackers can read arbitrary rows',
+        recommendation: 'Use parameterized queries',
+      }),
+    );
+
+    expect(body).toBe(
+      [
+        '**[HIGH] SQL injection**',
+        '',
+        'Unsanitized input reaches the query builder',
+        '',
+        'Impact: Remote attackers can read arbitrary rows',
+        '',
+        'Recommendation: Use parameterized queries',
+        '',
+        '<!-- rca-finding: fp-1 -->',
+      ].join('\n'),
+    );
+  });
+
+  it('renders Impact with only a description present', () => {
+    const body = inlineBody(
+      finding({ fingerprint: 'fp-1', description: 'desc', impact: 'impact here' }),
+    );
+
+    expect(body).toContain('desc\n\nImpact: impact here\n\n<!-- rca-finding: fp-1 -->');
+  });
+
+  it.each([
+    ['absent', undefined],
+    ['empty', ''],
+    ['whitespace', '   '],
+  ])('renders a legacy-identical body when impact is %s', (_label, impact) => {
+    const withoutImpact = inlineBody(
+      finding({ fingerprint: 'fp-1', description: 'desc', recommendation: 'fix it' }),
+    );
+    const withImpact =
+      impact === undefined
+        ? inlineBody(finding({ fingerprint: 'fp-1', description: 'desc', recommendation: 'fix it' }))
+        : inlineBody(
+            finding({ fingerprint: 'fp-1', description: 'desc', recommendation: 'fix it', impact }),
+          );
+
+    expect(withImpact).toBe(withoutImpact);
+    expect(withImpact).not.toContain('Impact:');
+  });
+
+  it('has no extra block when impact is absent and no description exists', () => {
+    const body = inlineBody(finding({ fingerprint: 'fp-1' }));
+
+    expect(body).toBe('**[HIGH] SQL injection**\n\n<!-- rca-finding: fp-1 -->');
+  });
+
+  it('truncates a long impact to MAX_FINDING_FIELD_CHARS with a trailing ellipsis', () => {
+    const longImpact = 'i'.repeat(MAX_FINDING_FIELD_CHARS + 500);
+    const body = inlineBody(finding({ fingerprint: 'fp-1', impact: longImpact }));
+
+    const expected = sanitizeFindingField(longImpact);
+    expect(expected.length).toBe(MAX_FINDING_FIELD_CHARS);
+    expect(expected.endsWith('...')).toBe(true);
+    expect(body).toContain(`Impact: ${expected}`);
+  });
+
+  it('neutralizes backticks, HTML comments and control chars in every field', () => {
+    const dangerous = 'a`b<!--c-->d\u0007e';
+    const body = inlineBody(
+      finding({
+        fingerprint: 'fp-1',
+        title: dangerous,
+        description: dangerous,
+        impact: dangerous,
+        recommendation: dangerous,
+      }),
+    );
+
+    const safe = sanitizeFindingField(dangerous);
+    expect(safe).toBe("a'bcde");
+    expect(body).not.toContain('`');
+    expect(body).not.toContain('<!--c-->');
+    expect(body).not.toContain('\u0007');
+    expect(body).toContain(`**[HIGH] ${safe}**`);
+    expect(body).toContain(`\n\n${safe}\n\n`);
+    expect(body).toContain(`Impact: ${safe}`);
+    expect(body).toContain(`Recommendation: ${safe}`);
+  });
+
+  it('keeps the hidden fingerprint marker as the final line', () => {
+    const body = inlineBody(
+      finding({ fingerprint: 'fp-1', impact: 'x', ruleId: 'SEC-SQLI' }),
+    );
+
+    expect(body.split('\n').at(-1)).toBe('<!-- rca-finding: fp-1 ruleId=SEC-SQLI -->');
+  });
+});
+
+describe('buildReviewBody impact', () => {
+  it('appends Impact after the fingerprint marker when present', () => {
+    const body = buildReviewBody([
+      finding({
+        fingerprint: 'fp-out',
+        line: 99,
+        description: 'desc',
+        recommendation: 'fix',
+        impact: 'data loss',
+      }),
+    ]);
+
+    const block = [
+      '- **[HIGH] SQL injection** (`src/app.ts:99`)',
+      '  desc',
+      '  Recommendation: fix',
+      '  <!-- rca-finding: fp-out -->',
+      '  Impact: data loss',
+    ].join('\n');
+    expect(body).toContain(block);
+  });
+
+  it('does not add an Impact line when impact is absent', () => {
+    const body = buildReviewBody([
+      finding({ fingerprint: 'fp-out', line: 99, description: 'desc', recommendation: 'fix' }),
+    ]);
+
+    expect(body).not.toContain('Impact:');
+    const lastLine = body.split('\n').at(-1);
+    expect(lastLine).toBe('  <!-- rca-finding: fp-out -->');
+  });
+
+  it.each(['', '   '])('does not add an Impact line for empty/whitespace impact (%j)', (impact) => {
+    const body = buildReviewBody([
+      finding({ fingerprint: 'fp-out', line: 99, description: 'desc', impact }),
+    ]);
+
+    expect(body).not.toContain('Impact:');
+  });
+
+  it('sanitizes and truncates Impact in the review body', () => {
+    const dangerousImpact = `${'z'.repeat(MAX_FINDING_FIELD_CHARS + 10)}\`<!--x-->`;
+    const body = buildReviewBody([finding({ fingerprint: 'fp-out', line: 99, impact: dangerousImpact })]);
+
+    expect(body).toContain(`  Impact: ${sanitizeFindingField(dangerousImpact)}`);
+    expect(body).not.toContain('<!--x-->');
+  });
+
+  it('preserves the analysis footer and budget while adding Impact', () => {
+    const body = buildReviewBody(
+      [finding({ fingerprint: 'fp-out', line: 99, impact: 'impact' })],
+      'uuid-42',
+    );
+
+    expect(body).toContain('_Analysis: uuid-42_');
+    expect(body).toContain('  Impact: impact');
+  });
+});
+
+describe('planReview decision/dedupe unaffected by impact', () => {
+  it('keeps decision, dedupe and resolve identical with or without impact', () => {
+    const withImpact = planReview(
+      baseInput({
+        findings: [finding({ fingerprint: 'fp-1', severity: 'CRITICAL', impact: 'boom' })],
+        existingThreads: [thread({ fingerprint: 'fp-gone' })],
+        failOn: 'critical',
+      }),
+    );
+    const withoutImpact = planReview(
+      baseInput({
+        findings: [finding({ fingerprint: 'fp-1', severity: 'CRITICAL' })],
+        existingThreads: [thread({ fingerprint: 'fp-gone' })],
+        failOn: 'critical',
+      }),
+    );
+
+    expect(withImpact.decision).toBe(withoutImpact.decision);
+    expect(withImpact.decision).toBe('REQUEST_CHANGES');
+    expect(withImpact.duplicatesSkipped).toEqual(withoutImpact.duplicatesSkipped);
+    expect(withImpact.toResolve.map((t) => t.fingerprint)).toEqual(
+      withoutImpact.toResolve.map((t) => t.fingerprint),
+    );
+    expect(withImpact.hasChanges).toBe(withoutImpact.hasChanges);
   });
 });

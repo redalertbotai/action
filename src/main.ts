@@ -17,6 +17,7 @@ import type {
   GitProviderAdapter,
   PrRef,
 } from './adapters/git_provider.js';
+import type { AnalysisCoverage } from './domain/analysis_coverage.js';
 import {
   rank,
   type ActionConfig,
@@ -27,12 +28,14 @@ import {
   type ExistingThread,
   type FailOn,
   type Finding,
+  type GitProviderName,
   type NewReviewDecision,
   type PublishOutcome,
   type RelatedContextItem,
   type ReviewDecision,
   type ReviewPlan,
   type Severity,
+  type ThreadReadResult,
 } from './domain/models.js';
 import { planReview } from './domain/review_planner.js';
 import type { DiffSource, PullRequestEventPayload } from './git/git_diff_source.js';
@@ -42,6 +45,7 @@ import { renderSummary } from './reporting/summary.js';
 import { detectProvider, resolveContext } from './source/ci_context.js';
 import { evaluateEventGuard } from './source/event_guard.js';
 import { collectSecrets } from './source/secrets.js';
+import { readThreadsResilient } from './source/thread_read.js';
 import type { Clock } from './util/clock.js';
 
 /** Environment variables the orchestration reads from. Tests inject a plain object. */
@@ -114,6 +118,9 @@ const MAX_PR_TEXT_CHARS = 4_000;
 const UNKNOWN_THREAD_METADATA = 'UNKNOWN';
 const DISMISS_MESSAGE =
   'Blocking findings were resolved or contested; the CHANGES_REQUESTED block was removed by Red Alert Bot.';
+/** Fixed, safe warning emitted and rendered in the summary when thread reading is unavailable. */
+const THREAD_READ_UNAVAILABLE_WARNING =
+  '[THREAD_READ_UNAVAILABLE] Existing review threads could not be read; inline comments and thread resolution were skipped.';
 
 /** Parses `.redalertignore` content: trims, drops blanks and `#` comments. */
 export function parseIgnorePatterns(content: string): readonly string[] {
@@ -510,12 +517,15 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
 
     const prRef = context.pr;
     const adapter = await gitProvider(config);
-    let existingThreads: readonly ExistingThread[] = [];
-    try {
-      existingThreads = await adapter.readThreads(prRef);
-    } catch (error) {
-      deps.warning(redactor.redact(`Could not read existing review threads: ${errorText(error)}`));
-    }
+    // Thread reading is resilient: a successful (possibly empty) listing and an unavailable read are
+    // distinguished so publication can degrade safely instead of silently assuming "no threads".
+    const threadRead: ThreadReadResult = await readThreadsResilient(
+      prRef,
+      adapter,
+      loggerFrom(deps, redactor),
+      deps.clock,
+    );
+    const existingThreads: readonly ExistingThread[] = threadRead.available ? threadRead.threads : [];
 
     const repoSlug = `${context.owner}/${context.repo}`;
     const prTitle = sanitizePrText(context.title, redactor);
@@ -599,6 +609,29 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       plannedReviewBase.decision !== 'REQUEST_CHANGES'
         ? { ...plannedReviewBase, decision: 'REQUEST_CHANGES' as const }
         : plannedReviewBase;
+    const decision = toOutputDecision(plannedReview.decision);
+    const activeCount = findings.filter((f: Finding) => f.active).length;
+    const coverage = analysis.coverage !== undefined ? { coverage: analysis.coverage } : {};
+
+    if (!threadRead.available) {
+      return await runDegraded(deps, redactor, adapter, prRef, {
+        analysisUuid: analysis.analysisUuid,
+        findings,
+        highest,
+        decision,
+        activeCount,
+        fails,
+        excludedFiles: res.excludedFiles,
+        truncatedFiles: res.truncatedFiles,
+        provider: config.provider,
+        outOfDiffFindings: plannedReview.outOfDiffFindings,
+        duplicatesSkipped: plannedReview.duplicatesSkipped.length,
+        slice,
+        threadRead,
+        coverage,
+      });
+    }
+
     const activeBlockingReview = await readActiveBlockingReview(
       deps,
       redactor,
@@ -631,10 +664,9 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         : plannedReview;
     const plan: ReviewPlan =
       unlockMode === 'approved' ? { ...reviewWithoutApproval, decision: 'APPROVE' } : reviewWithoutApproval;
-    const decision = toOutputDecision(plan.decision);
-    const activeCount = findings.filter((f: Finding) => f.active).length;
+    const unlockDecision = toOutputDecision(plan.decision);
 
-    applyOutputs(deps, analysis.analysisUuid, activeCount, highest, decision);
+    applyOutputs(deps, analysis.analysisUuid, activeCount, highest, unlockDecision);
     const outcome = await publishToProvider(
       deps,
       redactor,
@@ -659,15 +691,17 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       analysisUuid: analysis.analysisUuid,
       findings,
       highestSeverity: highest,
-      reviewDecision: decision,
+      reviewDecision: unlockDecision,
       excludedFiles: res.excludedFiles,
       truncatedFiles: res.truncatedFiles,
       skippedEmptyDiff: false,
       provider: config.provider,
       outOfDiffFindings: plan.outOfDiffFindings,
       ...(slice.items.length > 0 ? { contextSnippetsCount: slice.items.length, contextChars: slice.chars } : {}),
+      ...coverage,
       publish: {
         threadsRead: existingThreads.length,
+        threadsReadAvailable: true,
         inlinePosted: outcome.posted ? plan.inlineComments.length : 0,
         outOfDiffPosted: outcome.posted ? plan.outOfDiffFindings.length : 0,
         duplicatesSkipped: plan.duplicatesSkipped.length,
@@ -694,6 +728,89 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
     deps.setFailed(message);
     return { kind: 'error', message };
   }
+}
+
+/** Inputs required to finish a run in degraded thread-read mode. */
+interface DegradedRunInputs {
+  readonly analysisUuid: string;
+  readonly findings: readonly Finding[];
+  readonly highest: Severity;
+  readonly decision: NewReviewDecision;
+  readonly activeCount: number;
+  readonly fails: boolean;
+  readonly excludedFiles: readonly string[];
+  readonly truncatedFiles: readonly string[];
+  readonly provider: GitProviderName;
+  readonly outOfDiffFindings: readonly Finding[];
+  readonly duplicatesSkipped: number;
+  readonly slice: SliceResult;
+  readonly threadRead: Extract<ThreadReadResult, { readonly available: false }>;
+  /** `{ coverage }` when the analysis returned coverage, otherwise `{}`; spread into the summary. */
+  readonly coverage: { readonly coverage?: AnalysisCoverage | undefined };
+}
+
+/**
+ * Finishes a run when existing review threads could not be read.
+ *
+ * Because the prior thread state is unknown, no inline comments are posted, no threads are resolved
+ * and no active blocking review is approved or dismissed (that would risk duplicate comments and
+ * clearing state on incomplete information). The decision, `fail-on` and outputs are still derived
+ * from the findings; the summary carries a fixed safe warning and is written to the step summary
+ * always, and to the provider only when writes are allowed. The GitHub adapter updates an existing
+ * `<!-- rca-summary -->` review in place and never creates a new one in this mode.
+ */
+async function runDegraded(
+  deps: ActionDeps,
+  redactor: Redactor,
+  adapter: GitProviderAdapter,
+  prRef: PrRef,
+  input: DegradedRunInputs,
+): Promise<RunOutcome> {
+  const unavailable = input.threadRead;
+  const safeDetail =
+    (unavailable.status !== undefined ? ` (status=${String(unavailable.status)}` : ' (') +
+    `reason=${unavailable.reason})`;
+  deps.warning(redactor.redact(`${THREAD_READ_UNAVAILABLE_WARNING}${safeDetail}`));
+
+  applyOutputs(deps, input.analysisUuid, input.activeCount, input.highest, input.decision);
+
+  const summaryMarkdown = redactor.redact(
+    renderSummary({
+      analysisUuid: input.analysisUuid,
+      findings: input.findings,
+      highestSeverity: input.highest,
+      reviewDecision: input.decision,
+      excludedFiles: input.excludedFiles,
+      truncatedFiles: input.truncatedFiles,
+      skippedEmptyDiff: false,
+      provider: input.provider,
+      outOfDiffFindings: input.outOfDiffFindings,
+      ...(input.slice.items.length > 0
+        ? { contextSnippetsCount: input.slice.items.length, contextChars: input.slice.chars }
+        : {}),
+      ...input.coverage,
+      publish: {
+        threadsReadAvailable: false,
+        publishDegraded: true,
+        inlinePosted: 0,
+        outOfDiffPosted: 0,
+        threadsResolved: 0,
+        duplicatesSkipped: input.duplicatesSkipped,
+      },
+    }),
+  );
+
+  await deps.writeSummary(summaryMarkdown);
+  if (adapter.canWrite) {
+    await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
+  }
+
+  if (input.fails) {
+    deps.setFailed(
+      redactor.redact(`Highest severity ${input.highest} meets the fail-on threshold.`),
+    );
+  }
+  return { kind: 'completed', failed: input.fails, highestSeverity: input.highest };
 }
 
 /** Fetches runtime ingress limits; on any failure warns and returns `undefined` for configured defaults. */

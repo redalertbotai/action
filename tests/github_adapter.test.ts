@@ -5,6 +5,7 @@ import {
   type GitHubClient,
 } from '../src/adapters/github_adapter';
 import type { PrRef } from '../src/adapters/git_provider';
+import { ThreadReadError } from '../src/domain/errors';
 import type { ExistingThread, ReviewPlan } from '../src/domain/models';
 
 const PR: PrRef = { owner: 'acme', repo: 'app', number: 7 };
@@ -430,6 +431,65 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
     // The warning must not leak the raw comment body.
     const firstWarning = warn.mock.calls.at(0)?.[0];
     expect(String(firstWarning)).not.toContain('SQL injection');
+  });
+
+  it('rejects with a retryable ThreadReadError when both GraphQL and REST fail with 503', async () => {
+    const m = makeClient();
+    m.graphql.mockRejectedValueOnce(Object.assign(new Error('Service unavailable TOKEN-secret'), { status: 503 }));
+    m.paginate.mockRejectedValueOnce(
+      Object.assign(new Error('REST 503 body leaked sql-injection'), { status: 503 }),
+    );
+    const { logger, warn } = makeLogger();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger, botLogin: BOT_LOGIN });
+
+    const error: unknown = await adapter.readThreads(PR).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ThreadReadError);
+    expect(error).toMatchObject({ status: 503, retryable: true });
+    expect((error as Error).message).toBe('Thread read failed (status 503).');
+    // No body, login or token may leak into the error or warnings.
+    expect((error as Error).message).not.toContain('sql-injection');
+    expect((error as Error).message).not.toContain('TOKEN-secret');
+    for (const [message] of warn.mock.calls) {
+      expect(String(message)).not.toContain('sql-injection');
+      expect(String(message)).not.toContain('TOKEN-secret');
+    }
+  });
+
+  it.each([401, 403, 404])(
+    'rejects with a non-retryable ThreadReadError when both read paths fail with %i',
+    async (status) => {
+      const m = makeClient();
+      m.graphql.mockRejectedValueOnce(Object.assign(new Error('nope'), { status }));
+      m.paginate.mockRejectedValueOnce(Object.assign(new Error('nope'), { status }));
+      const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+      const error: unknown = await adapter.readThreads(PR).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ThreadReadError);
+      expect(error).toMatchObject({ status, retryable: false });
+      expect((error as Error).message).toBe(`Thread read failed (status ${status}).`);
+    },
+  );
+
+  it('propagates the REST status (not the GraphQL one) when only REST fails', async () => {
+    const m = makeClient();
+    m.graphql.mockRejectedValueOnce(Object.assign(new Error('graphql'), { status: 403 }));
+    m.paginate.mockRejectedValueOnce(Object.assign(new Error('rest'), { status: 500 }));
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    const error: unknown = await adapter.readThreads(PR).catch((e: unknown) => e);
+
+    expect(error).toMatchObject({ status: 500, retryable: true });
+  });
+
+  it('still resolves when GraphQL fails but the REST fallback succeeds', async () => {
+    const m = makeClient();
+    m.graphql.mockRejectedValueOnce(Object.assign(new Error('down'), { status: 503 }));
+    m.paginate.mockResolvedValueOnce([]);
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+
+    await expect(adapter.readThreads(PR)).resolves.toEqual([]);
   });
 });
 

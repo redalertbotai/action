@@ -7,6 +7,7 @@
  * Comment bodies must already be redacted by the caller; this adapter never logs them.
  */
 import type { Logger } from '../client/api_client';
+import { ThreadReadError } from '../domain/errors';
 import { formatFindingMarker, isSummaryComment, parseFindingMarkers } from '../domain/fingerprint';
 import type { ExistingThread, InlineComment, PublishOutcome, ReviewPlan } from '../domain/models';
 import { buildReviewBody } from '../domain/review_planner';
@@ -333,7 +334,15 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
       this.logger.warn(
         `GraphQL review threads unavailable (status ${statusOf(error) ?? 'unknown'}); using REST fallback.`,
       );
-      return toExistingThreads(await this.fetchRestThreads(pr), this.normalizedBotLogin);
+      let restThreads: NormalizedThread[];
+      try {
+        restThreads = await this.fetchRestThreads(pr);
+      } catch (restError) {
+        // Collapse both read paths into a safe error carrying only the REST status; the
+        // original error body/message is never propagated or logged here.
+        throw new ThreadReadError(statusOf(restError));
+      }
+      return toExistingThreads(restThreads, this.normalizedBotLogin);
     }
   }
 
