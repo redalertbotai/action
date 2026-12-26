@@ -184,6 +184,7 @@ function makeDeps(
   const outputs: Record<string, string> = {};
   const failures: string[] = [];
   const infos: string[] = [];
+  const debugs: string[] = [];
   const summaries: string[] = [];
   const fetchCalls: string[] = [];
   const fetchBodies: string[] = [];
@@ -228,6 +229,9 @@ function makeDeps(
     info: (message) => {
       infos.push(message);
     },
+    debug: (message) => {
+      debugs.push(message);
+    },
     warning: vi.fn(),
     writeSummary: (markdown) => {
       summaries.push(markdown);
@@ -241,7 +245,7 @@ function makeDeps(
     workspaceReader: new InMemoryWorkspaceReader(WORKSPACE_FILES),
     ...rest,
   };
-  return { deps, outputs, failures, summaries, infos, fetchCalls, fetchBodies, diffSource };
+  return { deps, outputs, failures, summaries, infos, debugs, fetchCalls, fetchBodies, diffSource };
 }
 
 const HIGH_FINDING = {
@@ -1252,7 +1256,7 @@ describe('runAction', () => {
       },
       diagnostics: { candidatesParsed: 9, candidatesDropped: 1, lineRangesAdjusted: 2 },
     };
-    const { deps, summaries, infos } = makeDeps({
+    const { deps, summaries, infos, debugs } = makeDeps({
       gitProvider: git.provider,
       fetchBody: {
         analysisUuid: 'uuid-coverage',
@@ -1282,7 +1286,7 @@ describe('runAction', () => {
     expect(prSummary).not.toContain('Diagnostics:');
     expect(prSummary).not.toContain('Publication degraded');
 
-    const logs = infos.join('\n');
+    const logs = debugs.join('\n');
     expect(logs).toContain('analysis coverage:');
     expect(logs).toContain('"queries":3');
     expect(logs).toContain('"surfaceCategories":["secrets_logs","http_client"]');
@@ -1290,6 +1294,8 @@ describe('runAction', () => {
     expect(logs).toContain('"publishDegraded":false');
     expect(logs).not.toContain(SAAS_KEY);
     expect(logs).not.toContain(GH_TOKEN);
+    expect(infos.join('\n')).not.toContain('analysis coverage:');
+    expect(infos.join('\n')).not.toContain('publication metrics:');
   });
 
   it('omits the analysis coverage section when the response has none', async () => {
@@ -1354,7 +1360,7 @@ describe('degraded thread read mode', () => {
       readThreadsError: new ThreadReadError(403),
       activeBlockingReview: { reviewId: 99 },
     });
-    const { deps, outputs, summaries, infos } = makeDeps({
+    const { deps, outputs, summaries, infos, debugs } = makeDeps({
       gitProvider: git.provider,
       fetchBody: { analysisUuid: 'uuid-deg-403', status: 'COMPLETED', findings: [HIGH_FINDING] },
       getInput: (name) =>
@@ -1379,8 +1385,9 @@ describe('degraded thread read mode', () => {
     expect(prMd).toContain(THREAD_WARNING_FRAGMENT);
     expect(prMd).toContain('| Threads read | unavailable |');
     expect(prMd).not.toContain('Publication degraded');
-    expect(infos.join('\n')).toContain('publication metrics:');
-    expect(infos.join('\n')).toContain('"publishDegraded":true');
+    expect(debugs.join('\n')).toContain('publication metrics:');
+    expect(debugs.join('\n')).toContain('"publishDegraded":true');
+    expect(infos.join('\n')).not.toContain('publication metrics:');
     expect(deps.warning).toHaveBeenCalledWith(expect.stringContaining('[THREAD_READ_UNAVAILABLE]'));
     expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
   });
@@ -1466,7 +1473,7 @@ describe('degraded thread read mode', () => {
     });
     const warnings: string[] = [];
     const infos: string[] = [];
-    const { deps, summaries, failures } = makeDeps({
+    const { deps, summaries, failures, debugs } = makeDeps({
       gitProvider: git.provider,
       fetchBody: { analysisUuid: 'uuid-priv', status: 'COMPLETED', findings: [HIGH_FINDING] },
       warning: (message: string) => {
@@ -1479,7 +1486,7 @@ describe('degraded thread read mode', () => {
 
     await runAction(deps);
 
-    const logs = [...warnings, ...infos, ...summaries, ...failures].join('\n');
+    const logs = [...warnings, ...infos, ...debugs, ...summaries, ...failures].join('\n');
     expect(logs).not.toContain(SAAS_KEY);
     expect(logs).not.toContain(GH_TOKEN);
     expect(logs).not.toContain(reply);
@@ -1751,6 +1758,7 @@ describe('dynamic ingress limits integration', () => {
   interface RoutedResponse {
     readonly status: number;
     readonly body: unknown;
+    readonly headers?: Record<string, string>;
   }
 
   function routedFetch(ingress: readonly RoutedResponse[], analysis: readonly RoutedResponse[]) {
@@ -1766,7 +1774,7 @@ describe('dynamic ingress limits integration', () => {
         return Promise.resolve(
           new Response(JSON.stringify(next?.body ?? {}), {
             status: next?.status ?? 404,
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...(next?.headers ?? {}) },
           }),
         );
       }
@@ -1778,7 +1786,7 @@ describe('dynamic ingress limits integration', () => {
       return Promise.resolve(
         new Response(JSON.stringify(next?.body ?? {}), {
           status: next?.status ?? 200,
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...(next?.headers ?? {}) },
         }),
       );
     };
@@ -1850,8 +1858,28 @@ describe('dynamic ingress limits integration', () => {
     expect(warnings).not.toContain(SAAS_KEY);
   });
 
-  it('falls back to configured limits on network error and still submits the analysis', async () => {
-    const analysisBodies: string[] = [];
+  it('fails fast with QUOTA_EXCEEDED when ingress limits reports exhausted workspace quota', async () => {
+    const routed = routedFetch(
+      [
+        {
+          status: 429,
+          body: { code: 'PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION', retryAfterSeconds: 5 },
+        },
+      ],
+      [OK_ANALYSIS],
+    );
+    const { deps, failures } = makeDeps({ diff: CONTEXT_DIFF, fetch: routed.fetch });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('error');
+    expect(routed.ingressCalls).toHaveLength(1);
+    expect(routed.analysisBodies).toHaveLength(0);
+    expect(failures.join('\n')).toContain('[QUOTA_EXCEEDED]');
+    expect(failures.join('\n').toLowerCase()).toContain('workspace analysis quota');
+  });
+
+  it('falls back to configured limits on network error and still submits the analysis', async () => {    const analysisBodies: string[] = [];
     let calls = 0;
     const fetch: FetchLike = (url, init) => {
       calls += 1;

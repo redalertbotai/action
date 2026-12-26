@@ -1,6 +1,7 @@
 import { ApiClient } from './client/api_client.js';
 import type { AnalysisResult, FetchLike, Logger } from './client/api_client.js';
 import { fetchIngressLimits } from './client/ingress_limits.js';
+import { QUOTA_EXCEEDED_MESSAGE } from './client/retry_policy.js';
 import { collectReadmeContext } from './context/readme_context.js';
 import { createGlobMatcher } from './diff_glob.js';
 import { sliceRelatedContext, type SliceResult } from './context/context_slicer.js';
@@ -79,6 +80,8 @@ export interface ActionDeps {
   setFailed: (message: string) => void;
   info: (message: string) => void;
   warning: (message: string) => void;
+  /** Debug-only runner output (hidden unless step debug logging is enabled). */
+  debug: (message: string) => void;
   writeSummary: (markdown: string) => Promise<void>;
   readTextFile: (path: string) => Promise<string>;
   readonly diffSource: DiffSource;
@@ -841,7 +844,12 @@ async function discoverIngressLimits(
     baseUrl: config.apiUrl,
     apiKey: config.saasApiKey,
     fetch: deps.fetch,
+    clock: deps.clock,
+    logger: loggerFrom(deps, redactor),
   });
+  if (discovery.kind === 'quota_exceeded') {
+    throw new ActionError(ActionErrorCode.QUOTA_EXCEEDED, QUOTA_EXCEEDED_MESSAGE);
+  }
   if (discovery.kind === 'ok') {
     return discovery.limits;
   }
@@ -1217,12 +1225,12 @@ function logCoverageTelemetry(
   coverage: AnalysisCoverage | undefined,
 ): void {
   const payload = coverage === undefined ? 'none' : JSON.stringify(coverage);
-  deps.info(redactor.redact(`analysis coverage: ${payload}`));
+  deps.debug(redactor.redact(`analysis coverage: ${payload}`));
 }
 
-/** Logs full publication counters (including the internal degraded flag) to the runner log. */
+/** Logs full publication counters (including the internal degraded flag) to the runner debug log. */
 function logPublishMetrics(deps: ActionDeps, redactor: Redactor, metrics: PublishMetrics): void {
-  deps.info(redactor.redact(`publication metrics: ${JSON.stringify(metrics)}`));
+  deps.debug(redactor.redact(`publication metrics: ${JSON.stringify(metrics)}`));
 }
 
 /**
