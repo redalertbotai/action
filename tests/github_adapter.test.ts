@@ -81,6 +81,7 @@ function emptyPlan(overrides: Partial<ReviewPlan> = {}): ReviewPlan {
     inlineComments: [],
     outOfDiffFindings: [],
     toResolve: [],
+    retainedThreads: [],
     duplicatesSkipped: [],
     overflowToSummary: [],
     decision: 'COMMENT',
@@ -880,33 +881,51 @@ describe('GitHubProviderAdapter.resolveThread', () => {
     const m = makeClient();
     const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
 
-    const outcome = await adapter.resolveThread(PR, thread, 'abcdef1234567');
+    const outcome = await adapter.resolveThread(PR, thread);
 
     expect(outcome).toBe('resolved');
     expect(m.graphql).toHaveBeenCalledWith(expect.stringContaining('resolveReviewThread'), { threadId: 'T1' });
     expect(m.createReply).not.toHaveBeenCalled();
   });
 
-  it('replies with a marker when the native mutation fails', async () => {
+  it('leaves the thread open instead of replying when the native mutation fails', async () => {
     const m = makeClient();
+    const log = makeLogger();
     m.graphql.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: log.logger });
 
-    const outcome = await adapter.resolveThread(PR, thread, 'abcdef1234567');
+    const outcome = await adapter.resolveThread(PR, thread);
 
-    expect(outcome).toBe('replied');
-    expect(m.createReply).toHaveBeenCalledWith({
-      owner: 'acme',
-      repo: 'app',
-      pull_number: 7,
-      comment_id: 501,
-      body: 'Resolved in commit abcdef1\n\n<!-- rca-finding: fp-abc123 -->',
-    });
+    expect(outcome).toBe('skipped');
+    expect(m.createReply).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledWith(
+      'Native thread resolution failed (status 403); leaving thread open.',
+    );
   });
 
-  it('replies directly when threadId is absent (REST fallback thread)', async () => {
+  it('logs only an allowlisted GraphQL error type, never the raw message', async () => {
     const m = makeClient();
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
+    const log = makeLogger();
+    m.graphql.mockRejectedValueOnce({
+      errors: [{ type: 'FORBIDDEN', message: 'raw sensitive graphql body token=abc' }],
+    });
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: log.logger });
+
+    const outcome = await adapter.resolveThread(PR, thread);
+
+    expect(outcome).toBe('skipped');
+    expect(m.createReply).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledWith(
+      'Native thread resolution failed (type FORBIDDEN); leaving thread open.',
+    );
+    expect(String(log.warn.mock.calls[0]?.[0])).not.toContain('raw sensitive');
+    expect(String(log.warn.mock.calls[0]?.[0])).not.toContain('token=abc');
+  });
+
+  it('leaves a REST-fallback thread open when threadId is absent', async () => {
+    const m = makeClient();
+    const log = makeLogger();
+    const adapter = new GitHubProviderAdapter({ client: m.client, logger: log.logger });
     // Build the thread explicitly: `delete` cannot be used on readonly optional fields.
     const threadWithoutId: ExistingThread = {
       fingerprint: thread.fingerprint,
@@ -917,11 +936,14 @@ describe('GitHubProviderAdapter.resolveThread', () => {
       bodySummary: '**High** SQL injection',
     };
 
-    const outcome = await adapter.resolveThread(PR, threadWithoutId, 'abcdef1234567');
+    const outcome = await adapter.resolveThread(PR, threadWithoutId);
 
-    expect(outcome).toBe('replied');
+    expect(outcome).toBe('skipped');
     expect(m.graphql).not.toHaveBeenCalled();
-    expect(m.createReply).toHaveBeenCalledTimes(1);
+    expect(m.createReply).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledWith(
+      'Native thread resolution unavailable (missing thread id); leaving thread open.',
+    );
   });
 
   it('returns skipped when neither threadId nor commentId is available', async () => {
@@ -929,23 +951,11 @@ describe('GitHubProviderAdapter.resolveThread', () => {
     const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
     const bare: ExistingThread = { fingerprint: 'fp-x', resolved: false, bodySummary: '' };
 
-    const outcome = await adapter.resolveThread(PR, bare, 'abcdef1');
+    const outcome = await adapter.resolveThread(PR, bare);
 
     expect(outcome).toBe('skipped');
     expect(m.graphql).not.toHaveBeenCalled();
     expect(m.createReply).not.toHaveBeenCalled();
-  });
-
-  it('returns skipped and disables writes when the reply is forbidden', async () => {
-    const m = makeClient();
-    m.graphql.mockRejectedValueOnce(new Error('graphql denied'));
-    m.createReply.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
-    const adapter = new GitHubProviderAdapter({ client: m.client, logger: makeLogger().logger });
-
-    const outcome = await adapter.resolveThread(PR, thread, 'abcdef1');
-
-    expect(outcome).toBe('skipped');
-    expect(adapter.canWrite).toBe(false);
   });
 });
 

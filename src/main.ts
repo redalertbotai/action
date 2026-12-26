@@ -41,7 +41,7 @@ import { planReview } from './domain/review_planner.js';
 import type { DiffSource, PullRequestEventPayload } from './git/git_diff_source.js';
 import { parseConfig, type RawInputs } from './inputs/config.js';
 import { Redactor } from './reporting/redact.js';
-import { renderSummary } from './reporting/summary.js';
+import { renderSummary, type PublishMetrics, type SummaryInput } from './reporting/summary.js';
 import { detectProvider, resolveContext } from './source/ci_context.js';
 import { evaluateEventGuard } from './source/event_guard.js';
 import { collectSecrets } from './source/secrets.js';
@@ -497,15 +497,18 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       const decision = toOutputDecision(fails ? 'REQUEST_CHANGES' : 'APPROVE');
       applyOutputs(deps, '', 0, 'NONE', decision);
       await deps.writeSummary(
-        renderSummary({
-          findings: [],
-          highestSeverity: 'NONE',
-          reviewDecision: decision,
-          excludedFiles: res.excludedFiles,
-          truncatedFiles: res.truncatedFiles,
-          skippedEmptyDiff: true,
-          provider: config.provider,
-        }),
+        renderSummary(
+          {
+            findings: [],
+            highestSeverity: 'NONE',
+            reviewDecision: decision,
+            excludedFiles: res.excludedFiles,
+            truncatedFiles: res.truncatedFiles,
+            skippedEmptyDiff: true,
+            provider: config.provider,
+          },
+          { audience: 'job-summary' },
+        ),
       );
       if (fails) {
         deps.setFailed(redactor.redact('Highest severity NONE meets the fail-on threshold.'));
@@ -610,8 +613,16 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
         ? { ...plannedReviewBase, decision: 'REQUEST_CHANGES' as const }
         : plannedReviewBase;
     const decision = toOutputDecision(plannedReview.decision);
+    if (plannedReview.retainedThreads.length > 0) {
+      deps.warning(
+        redactor.redact(
+          `${String(plannedReview.retainedThreads.length)} open review thread(s) kept because an active finding still targets the same location.`,
+        ),
+      );
+    }
     const activeCount = findings.filter((f: Finding) => f.active).length;
     const coverage = analysis.coverage !== undefined ? { coverage: analysis.coverage } : {};
+    logCoverageTelemetry(deps, redactor, analysis.coverage);
 
     if (!threadRead.available) {
       return await runDegraded(deps, redactor, adapter, prRef, {
@@ -687,7 +698,17 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       activeBlockingReview,
       outcome,
     );
-    const summaryMarkdown = renderSummary({
+    const publish: PublishMetrics = {
+      threadsRead: existingThreads.length,
+      threadsReadAvailable: true,
+      inlinePosted: outcome.posted ? plan.inlineComments.length : 0,
+      outOfDiffPosted: outcome.posted ? plan.outOfDiffFindings.length : 0,
+      duplicatesSkipped: plan.duplicatesSkipped.length,
+      threadsResolved: outcome.resolved,
+      publishDegraded: outcome.degraded,
+    };
+    logPublishMetrics(deps, redactor, publish);
+    const summaryInput: SummaryInput = {
       analysisUuid: analysis.analysisUuid,
       findings,
       highestSeverity: highest,
@@ -699,22 +720,16 @@ export async function runAction(deps: ActionDeps): Promise<RunOutcome> {
       outOfDiffFindings: plan.outOfDiffFindings,
       ...(slice.items.length > 0 ? { contextSnippetsCount: slice.items.length, contextChars: slice.chars } : {}),
       ...coverage,
-      publish: {
-        threadsRead: existingThreads.length,
-        threadsReadAvailable: true,
-        inlinePosted: outcome.posted ? plan.inlineComments.length : 0,
-        outOfDiffPosted: outcome.posted ? plan.outOfDiffFindings.length : 0,
-        duplicatesSkipped: plan.duplicatesSkipped.length,
-        threadsResolved: outcome.resolved,
-        publishDegraded: outcome.degraded,
-      },
+      publish,
       ...(unlockResult !== undefined
         ? { unlock: { mode: unlockResult, blockingFindings: blockingFindingsCount } }
         : {}),
-    });
-    await deps.writeSummary(summaryMarkdown);
+    };
+    const jobSummaryMarkdown = renderSummary(summaryInput, { audience: 'job-summary' });
+    await deps.writeSummary(jobSummaryMarkdown);
     if (outcome.posted || unlockResult === 'dismissed' || adapter.summaryInReview !== true) {
-      await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
+      const prSummaryMarkdown = renderSummary(summaryInput, { audience: 'pr' });
+      await upsertProviderSummary(deps, redactor, adapter, prRef, prSummaryMarkdown);
     }
 
     if (fails) {
@@ -774,35 +789,38 @@ async function runDegraded(
 
   applyOutputs(deps, input.analysisUuid, input.activeCount, input.highest, input.decision);
 
-  const summaryMarkdown = redactor.redact(
-    renderSummary({
-      analysisUuid: input.analysisUuid,
-      findings: input.findings,
-      highestSeverity: input.highest,
-      reviewDecision: input.decision,
-      excludedFiles: input.excludedFiles,
-      truncatedFiles: input.truncatedFiles,
-      skippedEmptyDiff: false,
-      provider: input.provider,
-      outOfDiffFindings: input.outOfDiffFindings,
-      ...(input.slice.items.length > 0
-        ? { contextSnippetsCount: input.slice.items.length, contextChars: input.slice.chars }
-        : {}),
-      ...input.coverage,
-      publish: {
-        threadsReadAvailable: false,
-        publishDegraded: true,
-        inlinePosted: 0,
-        outOfDiffPosted: 0,
-        threadsResolved: 0,
-        duplicatesSkipped: input.duplicatesSkipped,
-      },
-    }),
+  const publish: PublishMetrics = {
+    threadsReadAvailable: false,
+    publishDegraded: true,
+    inlinePosted: 0,
+    outOfDiffPosted: 0,
+    threadsResolved: 0,
+    duplicatesSkipped: input.duplicatesSkipped,
+  };
+  logPublishMetrics(deps, redactor, publish);
+  const summaryInput: SummaryInput = {
+    analysisUuid: input.analysisUuid,
+    findings: input.findings,
+    highestSeverity: input.highest,
+    reviewDecision: input.decision,
+    excludedFiles: input.excludedFiles,
+    truncatedFiles: input.truncatedFiles,
+    skippedEmptyDiff: false,
+    provider: input.provider,
+    outOfDiffFindings: input.outOfDiffFindings,
+    ...(input.slice.items.length > 0
+      ? { contextSnippetsCount: input.slice.items.length, contextChars: input.slice.chars }
+      : {}),
+    ...input.coverage,
+    publish,
+  };
+  const jobSummaryMarkdown = redactor.redact(
+    renderSummary(summaryInput, { audience: 'job-summary' }),
   );
-
-  await deps.writeSummary(summaryMarkdown);
+  await deps.writeSummary(jobSummaryMarkdown);
   if (adapter.canWrite) {
-    await upsertProviderSummary(deps, redactor, adapter, prRef, summaryMarkdown);
+    const prSummaryMarkdown = redactor.redact(renderSummary(summaryInput, { audience: 'pr' }));
+    await upsertProviderSummary(deps, redactor, adapter, prRef, prSummaryMarkdown);
   }
 
   if (input.fails) {
@@ -1187,6 +1205,24 @@ function loggerFrom(deps: ActionDeps, redactor: Redactor): Logger {
       deps.warning(redactor.redact(message));
     },
   };
+}
+
+/**
+ * Logs the complete sanitized `analysisCoverage` block to the runner log for technical diagnosis.
+ * Only validated counters, tokens and enums are emitted; no code content or secrets are included.
+ */
+function logCoverageTelemetry(
+  deps: ActionDeps,
+  redactor: Redactor,
+  coverage: AnalysisCoverage | undefined,
+): void {
+  const payload = coverage === undefined ? 'none' : JSON.stringify(coverage);
+  deps.info(redactor.redact(`analysis coverage: ${payload}`));
+}
+
+/** Logs full publication counters (including the internal degraded flag) to the runner log. */
+function logPublishMetrics(deps: ActionDeps, redactor: Redactor, metrics: PublishMetrics): void {
+  deps.info(redactor.redact(`publication metrics: ${JSON.stringify(metrics)}`));
 }
 
 /**

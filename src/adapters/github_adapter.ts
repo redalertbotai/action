@@ -8,7 +8,7 @@
  */
 import type { Logger } from '../client/api_client';
 import { ThreadReadError } from '../domain/errors';
-import { formatFindingMarker, isSummaryComment, parseFindingMarkers } from '../domain/fingerprint';
+import { isSummaryComment, parseFindingMarkers } from '../domain/fingerprint';
 import type { ExistingThread, InlineComment, PublishOutcome, ReviewPlan } from '../domain/models';
 import { buildReviewBody } from '../domain/review_planner';
 import type {
@@ -227,6 +227,38 @@ function statusOf(error: unknown): number | undefined {
   return undefined;
 }
 
+/**
+ * Returns a safe, allowlisted diagnostic for a GraphQL failure: the HTTP status when present or
+ * the first allowlisted GraphQL error type/code. The error message/body is never included.
+ */
+function graphqlFailureDetail(error: unknown): string {
+  const status = statusOf(error);
+  if (status !== undefined) {
+    return `status ${String(status)}`;
+  }
+  if (typeof error === 'object' && error !== null && 'errors' in error) {
+    const errors = (error as { errors?: unknown }).errors;
+    if (Array.isArray(errors)) {
+      for (const entry of errors) {
+        if (typeof entry !== 'object' || entry === null) {
+          continue;
+        }
+        const type = (entry as { type?: unknown }).type;
+        const extensions = (entry as { extensions?: unknown }).extensions;
+        const code =
+          typeof extensions === 'object' && extensions !== null && 'code' in extensions
+            ? (extensions as { code?: unknown }).code
+            : undefined;
+        const candidate = typeof type === 'string' ? type : typeof code === 'string' ? code : undefined;
+        if (candidate !== undefined && /^[A-Z][A-Z0-9_]{0,63}$/.test(candidate)) {
+          return `type ${candidate}`;
+        }
+      }
+    }
+  }
+  return 'status unknown';
+}
+
 /** Removes hidden HTML comments, trims and bounds a developer reply. */
 function sanitizeDeveloperReply(body: string, maxChars: number): string {
   const visible = body.replace(/<!--[\s\S]*?-->/g, '').trim();
@@ -436,41 +468,22 @@ export class GitHubProviderAdapter implements GitProviderAdapter {
     }
   }
 
-  async resolveThread(pr: PrRef, thread: ExistingThread, headSha: string): Promise<ResolveOutcome> {
+  async resolveThread(_pr: PrRef, thread: ExistingThread): Promise<ResolveOutcome> {
     if (!this.writable) {
       return 'skipped';
     }
-
-    if (thread.threadId !== undefined) {
-      try {
-        await this.client.graphql<unknown>(RESOLVE_THREAD_MUTATION, { threadId: thread.threadId });
-        return 'resolved';
-      } catch (error) {
-        this.logger.warn(
-          `Native thread resolution failed (status ${statusOf(error) ?? 'unknown'}); replying with marker.`,
-        );
-      }
-    }
-
-    if (thread.commentId === undefined) {
+    if (thread.threadId === undefined) {
+      this.logger.warn('Native thread resolution unavailable (missing thread id); leaving thread open.');
       return 'skipped';
     }
-
     try {
-      await this.client.rest.pulls.createReplyForReviewComment({
-        owner: pr.owner,
-        repo: pr.repo,
-        pull_number: pr.number,
-        comment_id: thread.commentId,
-        body: `Resolved in commit ${headSha.slice(0, 7)}\n\n${formatFindingMarker(thread.fingerprint, thread.ruleId)}`,
-      });
-      return 'replied';
+      await this.client.graphql<unknown>(RESOLVE_THREAD_MUTATION, { threadId: thread.threadId });
+      return 'resolved';
     } catch (error) {
-      if (statusOf(error) === 403) {
-        this.disableWrites();
-        return 'skipped';
-      }
-      throw error;
+      this.logger.warn(
+        `Native thread resolution failed (${graphqlFailureDetail(error)}); leaving thread open.`,
+      );
+      return 'skipped';
     }
   }
 

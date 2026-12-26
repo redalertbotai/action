@@ -189,6 +189,64 @@ describe('planReview auto-resolve', () => {
 
     expect(plan.toResolve).toEqual([]);
   });
+
+  it('retains an open thread when an active finding still targets the same file and line', () => {
+    const stale = thread({
+      fingerprint: 'fp-old',
+      file: 'src/app.ts',
+      line: 10,
+      ruleId: 'SEC-OTHER',
+    });
+    const replacement = finding({
+      fingerprint: 'fp-new',
+      file: 'src/app.ts',
+      line: 10,
+      ruleId: 'SEC-OTHER',
+    });
+    const plan = planReview(baseInput({ findings: [replacement], existingThreads: [stale] }));
+
+    expect(plan.toResolve).toEqual([]);
+    expect(plan.retainedThreads).toEqual([stale]);
+    expect(plan.inlineComments.map((c) => c.fingerprint)).toEqual(['fp-new']);
+  });
+
+  it('retains an open thread when a replacement finding shares file and ruleId after a line move', () => {
+    const stale = thread({
+      fingerprint: 'fp-old',
+      file: 'src/app.ts',
+      line: 10,
+      ruleId: 'SEC-OTHER',
+    });
+    const replacement = finding({
+      fingerprint: 'fp-new',
+      file: 'src/app.ts',
+      line: 12,
+      ruleId: 'SEC-OTHER',
+    });
+    const plan = planReview(baseInput({ findings: [replacement], existingThreads: [stale] }));
+
+    expect(plan.toResolve).toEqual([]);
+    expect(plan.retainedThreads).toEqual([stale]);
+  });
+
+  it('still resolves a thread when the only active finding targets another file', () => {
+    const stale = thread({
+      fingerprint: 'fp-old',
+      file: 'src/app.ts',
+      line: 10,
+      ruleId: 'SEC-OTHER',
+    });
+    const other = finding({
+      fingerprint: 'fp-new',
+      file: 'src/other.ts',
+      line: 10,
+      ruleId: 'SEC-OTHER',
+    });
+    const plan = planReview(baseInput({ findings: [other], existingThreads: [stale] }));
+
+    expect(plan.toResolve).toEqual([stale]);
+    expect(plan.retainedThreads).toEqual([]);
+  });
 });
 
 describe('planReview verdict', () => {

@@ -62,6 +62,12 @@ the thread to be resolved first): it submits an `APPROVE` review when
 records that findings were resolved or contested and the blocking review was removed. Set
 `bot-login` when the app login must be matched explicitly.
 
+When `auto-resolve` is enabled, an open thread is resolved only when its fingerprint is no longer
+reported and no active finding still targets the same file and line (or the same file and rule).
+If the provider's native thread resolution fails (or the thread id is unavailable in a
+REST-fallback read), the action leaves the thread open and logs a safe warning instead of posting a
+`Resolved in commit ...` reply.
+
 ## GitLab CI
 
 The action ships a reusable GitLab CI template that runs the pinned `dist/index.js` bundle, so
@@ -102,20 +108,25 @@ unchanged. Finding text fields (title, description, recommendation and impact) a
 characters are stripped, backticks are neutralized, hidden HTML comment markers are removed, and
 long values are truncated to 1,000 characters.
 
-When the polling response includes an `analysisCoverage` block, the summary gains a compact
-`### Analysis coverage` section. Only safe counters, booleans, enums and short token lists are shown
-(paths, symbols, code content and advisory names are never included):
+When the polling response includes an `analysisCoverage` block, the Pull Request comment gains a
+concise `### Analysis coverage` section focused on developer-facing information:
 
-- `Knowledge:` `enabled`/`degraded` flags, `queries`, `chunks`, `categories`, `checklists` and
-  `stackIds`.
-- `SCA:` `status`, `manifests`, dependencies `extracted`/`queried`, `observed`/`covered`/`uncovered`
-  ecosystems and the advisory database timestamp.
-- `Diagnostics:` candidates `parsed`/`dropped` and line ranges `adjusted`.
+- `Stacks:` friendly stack labels derived from `stackIds` (for example `Go`, `Java (Spring)`).
+- `Security vectors evaluated:` readable labels for the detected `surfaceCategories` (for example
+  `Secrets & Logging`, `Outbound HTTP / SSRF`, `Command Execution`).
+- `Dependencies:` objective SCA notes: `No dependency manifests modified in this PR` when SCA was
+  skipped or no manifests changed; `Dependency advisory check temporarily unavailable` when SCA is
+  degraded; `Dependency advisory check is disabled` when disabled; and, when SCA ran and some
+  ecosystems are not covered, one note per uncovered ecosystem. For example:
+  `Dependency manifest detected (go); automated SCA advisory lookup is not yet available for this
+  ecosystem`. Fully covered PRs show no dependency note.
 
-The section also emits explicit warnings when knowledge coverage is degraded, when the SCA status is
-not `ok` (`degraded`, `disabled` or `skipped`), or when some ecosystems are uncovered. An absence of
-SCA findings does **not** guarantee complete dependency coverage. Lists are capped at 10 items
-(followed by `... +N more`). When there is no coverage block, the summary is unchanged.
+Internal engine and parser telemetry (`queries`, `chunks`, `checklists`, `enabled`/`degraded` flags,
+diagnostics counters, covered/observed ecosystem lists and generic coverage warnings) is not
+published in the PR comment. Paths, symbols, code content, advisory names and secrets are never
+included. The full `analysisCoverage` block and publication metrics are logged to the Actions
+runner output for technical diagnosis, and the job summary keeps the detailed coverage
+diagnostics. The PR comment section is omitted when there is nothing actionable to show.
 
 ## Degraded publication (thread read unavailable)
 
@@ -132,7 +143,8 @@ When the thread state remains unavailable, the action runs in **degraded mode**:
   GitLab), with the warning
   `[THREAD_READ_UNAVAILABLE] Existing review threads could not be read; inline comments and thread
   resolution were skipped.`;
-- the publication metrics table shows `Threads read | unavailable` and `Publication degraded | yes`;
+- the Pull Request comment shows `Threads read | unavailable` (the internal `Publication degraded`
+  flag stays in the job summary and Actions logs);
 - the exit code and `fail-on` behavior are unchanged and still derive from the analysis findings.
 
 A successful read, including an empty list, keeps the normal flow.
@@ -175,7 +187,7 @@ generic terminal-status error. These changes add no new inputs, outputs or envir
 | `llm-api-key` | no | `''` | Optional BYOK API key. Never logged. |
 | `llm-model` | no | `''` | Optional BYOK model identifier. |
 | `max-inline-comments` | no | `25` | Maximum inline review comments published per run (positive integer). |
-| `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`). |
+| `auto-resolve` | no | `true` | Automatically resolve findings no longer reported by the analysis (`true` or `false`); threads with a replacement active finding at the same file and line/rule are kept open. |
 | `post-clean-review` | no | `false` | Post a single clean review when the analysis reports no findings (`true` or `false`). |
 | `min-severity-to-block` | no | `high` | Optional override for the minimum blocking severity: `critical`, `high`, `medium`, `low` or `none`. The API Web policy is primary unless a local explicit override is stricter; with neither local input set the default is `high`. |
 | `auto-approve-when-clean` | no | `false` | Backward-compatible boolean alias for `unlock-mode` (`true` -> `approved`, `false` -> `dismiss`). |

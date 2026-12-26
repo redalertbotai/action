@@ -241,7 +241,7 @@ function makeDeps(
     workspaceReader: new InMemoryWorkspaceReader(WORKSPACE_FILES),
     ...rest,
   };
-  return { deps, outputs, failures, summaries, fetchCalls, fetchBodies, diffSource };
+  return { deps, outputs, failures, summaries, infos, fetchCalls, fetchBodies, diffSource };
 }
 
 const HIGH_FINDING = {
@@ -690,6 +690,53 @@ describe('runAction', () => {
     await runAction(deps);
 
     expect(git.resolveThread).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a thread open when a replacement finding targets the same location with a new fingerprint', async () => {
+    const stale: ExistingThread = {
+      fingerprint: 'fp-old',
+      resolved: false,
+      bodySummary: '**[LOW] _read_manifest**',
+      file: 'src/app.ts',
+      line: 2,
+      ruleId: 'SEC-OTHER',
+    };
+    const replacement = {
+      fingerprint: 'fp-new',
+      severity: 'LOW',
+      file: 'src/app.ts',
+      line: 2,
+      title: '_read_manifest',
+      ruleId: 'SEC-OTHER',
+      active: true,
+    };
+    const git = makeGitProvider({ threads: [stale] });
+    const warnings: string[] = [];
+    const { deps, summaries } = makeDeps({
+      gitProvider: git.provider,
+      fetchBody: {
+        analysisUuid: 'uuid-replacement',
+        status: 'COMPLETED',
+        findings: [replacement],
+      },
+      warning: (message: string) => {
+        warnings.push(message);
+      },
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome).toMatchObject({ kind: 'completed', failed: false, highestSeverity: 'LOW' });
+    expect(git.resolveThread).not.toHaveBeenCalled();
+    const plan = git.publishReview.mock.calls[0]?.[1] as ReviewPlan;
+    expect(plan.toResolve).toEqual([]);
+    expect(plan.retainedThreads).toEqual([stale]);
+    expect(plan.inlineComments).toHaveLength(1);
+    expect(plan.inlineComments[0]?.fingerprint).toBe('fp-new');
+    expect(warnings).toContain(
+      '1 open review thread(s) kept because an active finding still targets the same location.',
+    );
+    expect(summaries.join('\n')).not.toContain('Resolved in commit');
   });
 
   it('emits a three-state review-decision output', async () => {
@@ -1183,33 +1230,66 @@ describe('runAction', () => {
     expect(md).toContain('| Threads resolved | 1 |');
   });
 
-  it('renders analysis coverage in the step summary when the response carries it', async () => {
+  it('renders clean coverage in the PR comment and full telemetry in job summary and logs', async () => {
     const git = makeGitProvider();
-    const { deps, summaries } = makeDeps({
+    const analysisCoverage = {
+      knowledge: {
+        enabled: true,
+        degraded: false,
+        queries: 3,
+        chunks: 12,
+        surfaceCategories: ['secrets_logs', 'http_client'],
+        checklists: { contexts: 2, stackItems: 5, stackIds: ['go', 'java-spring'] },
+      },
+      sca: {
+        status: 'skipped',
+        manifests: 0,
+        dependenciesExtracted: 0,
+        dependenciesQueried: 0,
+        coveredEcosystems: ['maven'],
+        observedEcosystems: [],
+        uncoveredEcosystems: [],
+      },
+      diagnostics: { candidatesParsed: 9, candidatesDropped: 1, lineRangesAdjusted: 2 },
+    };
+    const { deps, summaries, infos } = makeDeps({
       gitProvider: git.provider,
       fetchBody: {
         analysisUuid: 'uuid-coverage',
         status: 'COMPLETED',
         findings: [],
-        analysisCoverage: {
-          knowledge: {
-            enabled: true,
-            degraded: true,
-            queries: 3,
-            chunks: 12,
-            surfaceCategories: ['auth', 'api'],
-            checklists: { contexts: 2, stackItems: 5, stackIds: ['node'] },
-          },
-          diagnostics: { candidatesParsed: 9, candidatesDropped: 1, lineRangesAdjusted: 2 },
-        },
+        analysisCoverage,
       },
     });
 
     await runAction(deps);
 
-    const md = summaries.join('\n');
-    expect(md).toContain('### Analysis coverage');
-    expect(md).toContain('Knowledge: enabled=true, degraded=true');
+    const jobSummary = summaries.join('\n');
+    expect(jobSummary).toContain('### Analysis coverage');
+    expect(jobSummary).toContain('Knowledge: enabled=true, degraded=false, queries=3, chunks=12');
+    expect(jobSummary).toContain('Diagnostics: parsed=9, dropped=1, line ranges adjusted=2');
+
+    const prSummary = String(git.upsertSummary.mock.calls[0]?.[1] ?? '');
+    expect(prSummary).toContain('### Analysis coverage');
+    expect(prSummary).toContain('- Stacks: Go, Java (Spring)');
+    expect(prSummary).toContain(
+      '- Security vectors evaluated: Secrets & Logging, Outbound HTTP / SSRF',
+    );
+    expect(prSummary).toContain('- Dependencies: No dependency manifests modified in this PR');
+    expect(prSummary).not.toContain('queries=');
+    expect(prSummary).not.toContain('chunks=');
+    expect(prSummary).not.toContain('covered=');
+    expect(prSummary).not.toContain('Diagnostics:');
+    expect(prSummary).not.toContain('Publication degraded');
+
+    const logs = infos.join('\n');
+    expect(logs).toContain('analysis coverage:');
+    expect(logs).toContain('"queries":3');
+    expect(logs).toContain('"surfaceCategories":["secrets_logs","http_client"]');
+    expect(logs).toContain('publication metrics:');
+    expect(logs).toContain('"publishDegraded":false');
+    expect(logs).not.toContain(SAAS_KEY);
+    expect(logs).not.toContain(GH_TOKEN);
   });
 
   it('omits the analysis coverage section when the response has none', async () => {
@@ -1274,7 +1354,7 @@ describe('degraded thread read mode', () => {
       readThreadsError: new ThreadReadError(403),
       activeBlockingReview: { reviewId: 99 },
     });
-    const { deps, outputs, summaries } = makeDeps({
+    const { deps, outputs, summaries, infos } = makeDeps({
       gitProvider: git.provider,
       fetchBody: { analysisUuid: 'uuid-deg-403', status: 'COMPLETED', findings: [HIGH_FINDING] },
       getInput: (name) =>
@@ -1295,6 +1375,12 @@ describe('degraded thread read mode', () => {
     expect(md).toContain('| Threads read | unavailable |');
     expect(md).toContain('| Publication degraded | yes |');
     expect(md).not.toContain('Blocking review unlocked');
+    const prMd = String(git.upsertSummary.mock.calls[0]?.[1] ?? '');
+    expect(prMd).toContain(THREAD_WARNING_FRAGMENT);
+    expect(prMd).toContain('| Threads read | unavailable |');
+    expect(prMd).not.toContain('Publication degraded');
+    expect(infos.join('\n')).toContain('publication metrics:');
+    expect(infos.join('\n')).toContain('"publishDegraded":true');
     expect(deps.warning).toHaveBeenCalledWith(expect.stringContaining('[THREAD_READ_UNAVAILABLE]'));
     expect(outputs['review-decision']).toBe('CHANGES_REQUESTED');
   });
