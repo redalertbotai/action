@@ -29,6 +29,27 @@ const FULL_COVERAGE: AnalysisCoverage = {
   diagnostics: { candidatesParsed: 10, candidatesDropped: 2, lineRangesAdjusted: 1 },
 };
 
+const PR_COVERAGE: AnalysisCoverage = {
+  knowledge: {
+    enabled: true,
+    degraded: false,
+    queries: 4,
+    chunks: 12,
+    surfaceCategories: ['secrets_logs', 'http_client', 'subprocess'],
+    checklists: { contexts: 3, stackItems: 8, stackIds: ['go', 'java-spring'] },
+  },
+  sca: {
+    status: 'skipped',
+    manifests: 0,
+    dependenciesExtracted: 0,
+    dependenciesQueried: 0,
+    coveredEcosystems: ['maven'],
+    observedEcosystems: [],
+    uncoveredEcosystems: [],
+  },
+  diagnostics: { candidatesParsed: 10, candidatesDropped: 2, lineRangesAdjusted: 1 },
+};
+
 const BASE: SummaryInput = {
   analysisUuid: '11111111-2222-3333-4444-555555555555',
   findings: [finding('HIGH'), finding('HIGH'), finding('LOW')],
@@ -141,7 +162,7 @@ describe('renderSummary', () => {
     expect(md).not.toContain('fp-old');
   });
 
-  it('renders only the publish counters that are present', () => {
+  it('renders only the publish counters that are present in the PR comment', () => {
     const md = renderSummary({
       ...BASE,
       publish: { threadsRead: 3, inlinePosted: 2, duplicatesSkipped: 1, publishDegraded: true },
@@ -149,8 +170,20 @@ describe('renderSummary', () => {
     expect(md).toContain('| Threads read | 3 |');
     expect(md).toContain('| Inline comments posted | 2 |');
     expect(md).toContain('| Duplicates skipped | 1 |');
-    expect(md).toContain('| Publication degraded | yes |');
+    expect(md).not.toContain('Publication degraded');
     expect(md).not.toContain('Threads resolved');
+  });
+
+  it('omits Publication degraded from the PR comment and keeps it in the job summary', () => {
+    const input: SummaryInput = {
+      ...BASE,
+      publish: { threadsRead: 1, publishDegraded: true },
+    };
+    expect(renderSummary(input)).not.toContain('Publication degraded');
+    expect(renderSummary(input, { audience: 'job-summary' })).toContain('| Publication degraded | yes |');
+    expect(
+      renderSummary({ ...BASE, publish: { publishDegraded: false } }, { audience: 'job-summary' }),
+    ).toContain('| Publication degraded | no |');
   });
 
   it('renders no publish block when metrics are absent', () => {
@@ -204,35 +237,174 @@ function coverageBlock(md: string): string {
   return out.join('\n');
 }
 
-describe('renderSummary — Analysis coverage', () => {
-  it('renders a complete ok coverage block without warnings', () => {
-    const md = renderSummary({ ...BASE, coverage: FULL_COVERAGE });
+describe('renderSummary — Analysis coverage (PR comment)', () => {
+  it('shows stacks, friendly security vectors and the no-manifests note without internal telemetry', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: PR_COVERAGE,
+      publish: { threadsRead: 1, publishDegraded: true },
+    });
     expect(md).toContain('### Analysis coverage');
+    expect(md).toContain('- Stacks: Go, Java (Spring)');
     expect(md).toContain(
-      '- Knowledge: enabled=true, degraded=false, queries=4, chunks=12, ' +
-        'categories=auth, crypto, network, checklists=3 contexts / 8 items, stackIds=spring, node',
+      '- Security vectors evaluated: Secrets & Logging, Outbound HTTP / SSRF, Command Execution',
     );
-    expect(md).toContain(
-      '- SCA: status=ok, manifests=2, dependencies=30 extracted / 28 queried, ' +
-        'observed=npm, maven, covered=npm, maven, uncovered=none, ' +
-        'advisoryDb=2026-12-01T00:00:00Z',
-    );
-    expect(md).toContain('- Diagnostics: parsed=10, dropped=2, line ranges adjusted=1');
+    expect(md).toContain('- Dependencies: No dependency manifests modified in this PR');
+    expect(md).not.toContain('covered=');
+    expect(md).not.toContain('queries=');
+    expect(md).not.toContain('chunks=');
+    expect(md).not.toContain('enabled=');
+    expect(md).not.toContain('degraded=');
+    expect(md).not.toContain('checklists=');
+    expect(md).not.toContain('Diagnostics:');
+    expect(md).not.toContain('uncovered=');
+    expect(md).not.toContain('observed=');
+    expect(md).not.toContain('advisoryDb=');
+    expect(md).not.toContain('Publication degraded');
     expect(md).not.toContain('**Warning:**');
   });
 
-  it('orders bullets Knowledge, SCA, Diagnostics', () => {
-    const block = coverageBlock(renderSummary({ ...BASE, coverage: FULL_COVERAGE }));
-    const lines = block.split('\n').filter((l) => l.startsWith('- '));
-    expect(lines[0]).toMatch(/^- Knowledge:/);
-    expect(lines[1]).toMatch(/^- SCA:/);
-    expect(lines[2]).toMatch(/^- Diagnostics:/);
+  it('maps every internal security surface category to a friendly label', () => {
+    const expected: Record<string, string> = {
+      secrets_logs: 'Secrets & Logging',
+      filesystem: 'Filesystem',
+      unbounded_file_read: 'Resource & File Limits',
+      unsafe_file_write: 'File Writes',
+      sql_templates_deser: 'SQL, Templates & Deserialization',
+      http_client: 'Outbound HTTP / SSRF',
+      subprocess: 'Command Execution',
+      cicd_containers: 'CI/CD & Containers',
+    };
+    for (const [token, label] of Object.entries(expected)) {
+      const md = renderSummary({
+        ...BASE,
+        coverage: {
+          knowledge: { ...FULL_COVERAGE.knowledge!, surfaceCategories: [token] },
+        },
+      });
+      expect(md).toContain(`- Security vectors evaluated: ${label}`);
+      expect(md).not.toContain(token);
+    }
+  });
+
+  it('humanizes unknown categories and drops invalid or duplicate tokens', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: {
+        knowledge: {
+          ...FULL_COVERAGE.knowledge!,
+          surfaceCategories: ['custom_input', 'custom_input', 'bad token', '../secret', '<script>'],
+        },
+      },
+    });
+    expect(md).toContain('- Security vectors evaluated: Custom Input');
+    expect(md).not.toContain('bad token');
+    expect(md).not.toContain('../secret');
+    expect(md).not.toContain('<script>');
+  });
+
+  it('shows friendly stack labels and omits empty stacks/vectors lines', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: {
+        knowledge: {
+          enabled: true,
+          degraded: false,
+          queries: 1,
+          chunks: 1,
+          surfaceCategories: [],
+          checklists: { contexts: 0, stackItems: 0, stackIds: ['go', 'spring', 'spring'] },
+        },
+      },
+    });
+    expect(md).toContain('- Stacks: Go, Java (Spring)');
+    expect(md).not.toContain('- Security vectors evaluated:');
+  });
+
+  it('omits the whole section when only internal diagnostics or engine counters exist', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: {
+        knowledge: { enabled: false, degraded: true, queries: 1, chunks: 2, surfaceCategories: [] },
+        diagnostics: { candidatesParsed: 1, candidatesDropped: 0, lineRangesAdjusted: 0 },
+      },
+    });
+    expect(md).not.toContain('### Analysis coverage');
+    expect(md).not.toContain('Diagnostics');
+    expect(md).not.toContain('queries=');
+    expect(md).not.toContain('degraded=');
+  });
+
+  it('shows the uncovered-ecosystem note only for ecosystems reported as uncovered', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: {
+        sca: {
+          ...FULL_COVERAGE.sca!,
+          status: 'ok',
+          manifests: 1,
+          coveredEcosystems: ['npm'],
+          observedEcosystems: ['npm', 'go'],
+          uncoveredEcosystems: ['go'],
+        },
+      },
+    });
+    expect(md).toContain(
+      '- Dependencies: Dependency manifest detected (go); automated SCA advisory lookup is not yet available for this ecosystem',
+    );
+    expect(md).not.toContain('covered=');
+    expect(md).not.toContain('observed=');
+    expect(md).not.toContain('uncovered=');
+    expect(md).not.toContain('**Warning:**');
+  });
+
+  it('shows only the temporarily-unavailable note when SCA is degraded', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: {
+        sca: { ...FULL_COVERAGE.sca!, status: 'degraded', uncoveredEcosystems: ['go'] },
+      },
+    });
+    expect(md).toContain('- Dependencies: Dependency advisory check temporarily unavailable');
+    expect(md).not.toContain('Dependency manifest detected');
+    expect(md).not.toContain('status=degraded');
+    expect(md).not.toContain('**Warning:**');
+  });
+
+  it('shows the no-manifests note when manifests is zero even with ok status', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: { sca: { ...FULL_COVERAGE.sca!, status: 'ok', manifests: 0 } },
+    });
+    expect(md).toContain('- Dependencies: No dependency manifests modified in this PR');
+    expect(md).not.toContain('covered=');
+  });
+
+  it('omits dependency notes when SCA is ok and fully covered', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: { sca: { ...FULL_COVERAGE.sca!, uncoveredEcosystems: [] } },
+    });
+    expect(md).not.toContain('- Dependencies:');
+    expect(md).not.toContain('### Analysis coverage');
+  });
+
+  it('does not publish degraded-knowledge flags or warnings in the PR comment', () => {
+    const md = renderSummary({
+      ...BASE,
+      coverage: {
+        knowledge: { ...FULL_COVERAGE.knowledge!, degraded: true, enabled: false },
+      },
+    });
+    expect(md).not.toContain('degraded');
+    expect(md).not.toContain('enabled');
+    expect(md).not.toContain('**Warning:**');
   });
 
   it('positions the coverage section after severity rows and before out-of-diff findings', () => {
     const md = renderSummary({
       ...BASE,
-      coverage: FULL_COVERAGE,
+      coverage: PR_COVERAGE,
       outOfDiffFindings: [finding('MEDIUM')],
     });
     const sev = md.indexOf('### Findings by severity');
@@ -248,10 +420,54 @@ describe('renderSummary — Analysis coverage', () => {
     expect(legacy).not.toContain('### Analysis coverage');
     expect(renderSummary({ ...BASE, coverage: undefined })).toBe(legacy);
     expect(renderSummary({ ...BASE, coverage: {} })).toBe(legacy);
+    expect(renderSummary({ ...BASE, coverage: {} }, { audience: 'job-summary' })).toBe(
+      renderSummary(BASE, { audience: 'job-summary' }),
+    );
+  });
+
+  it('exposes no paths, symbols, advisory names, content or secrets in the coverage section', () => {
+    const block = coverageBlock(renderSummary({ ...BASE, coverage: PR_COVERAGE }));
+    expect(block).not.toMatch(/src\/|\.ts\b|package-lock|filteredDiff|relatedContext|Bearer|api-key/i);
+    expect(block).not.toMatch(/GHSA-|CVE-/);
+  });
+
+  it('is deterministic for identical coverage input', () => {
+    expect(renderSummary({ ...BASE, coverage: PR_COVERAGE })).toBe(
+      renderSummary({ ...BASE, coverage: PR_COVERAGE }),
+    );
+  });
+});
+
+describe('renderSummary — Analysis coverage (job summary)', () => {
+  const jobSummary = (input: SummaryInput): string =>
+    renderSummary(input, { audience: 'job-summary' });
+
+  it('renders a complete ok coverage block without warnings', () => {
+    const md = jobSummary({ ...BASE, coverage: FULL_COVERAGE });
+    expect(md).toContain('### Analysis coverage');
+    expect(md).toContain(
+      '- Knowledge: enabled=true, degraded=false, queries=4, chunks=12, ' +
+        'categories=auth, crypto, network, checklists=3 contexts / 8 items, stackIds=spring, node',
+    );
+    expect(md).toContain(
+      '- SCA: status=ok, manifests=2, dependencies=30 extracted / 28 queried, ' +
+        'observed=npm, maven, covered=npm, maven, uncovered=none, ' +
+        'advisoryDb=2026-12-01T00:00:00Z',
+    );
+    expect(md).toContain('- Diagnostics: parsed=10, dropped=2, line ranges adjusted=1');
+    expect(md).not.toContain('**Warning:**');
+  });
+
+  it('orders bullets Knowledge, SCA, Diagnostics', () => {
+    const block = coverageBlock(jobSummary({ ...BASE, coverage: FULL_COVERAGE }));
+    const lines = block.split('\n').filter((l) => l.startsWith('- '));
+    expect(lines[0]).toMatch(/^- Knowledge:/);
+    expect(lines[1]).toMatch(/^- SCA:/);
+    expect(lines[2]).toMatch(/^- Diagnostics:/);
   });
 
   it('warns when knowledge coverage is degraded', () => {
-    const md = renderSummary({
+    const md = jobSummary({
       ...BASE,
       coverage: { knowledge: { ...FULL_COVERAGE.knowledge!, degraded: true } },
     });
@@ -261,7 +477,7 @@ describe('renderSummary — Analysis coverage', () => {
   });
 
   it('uses checklists=unavailable and omits stackIds when checklists are absent', () => {
-    const md = renderSummary({
+    const md = jobSummary({
       ...BASE,
       coverage: {
         knowledge: {
@@ -280,7 +496,7 @@ describe('renderSummary — Analysis coverage', () => {
   it.each(['degraded', 'disabled', 'skipped'] as const)(
     'warns when SCA status is %s',
     (status) => {
-      const md = renderSummary({ ...BASE, coverage: { sca: { ...FULL_COVERAGE.sca!, status } } });
+      const md = jobSummary({ ...BASE, coverage: { sca: { ...FULL_COVERAGE.sca!, status } } });
       expect(md).toContain(
         `- **Warning:** SCA coverage status is ${status}; dependency findings may be incomplete.`,
       );
@@ -288,7 +504,7 @@ describe('renderSummary — Analysis coverage', () => {
   );
 
   it('warns about uncovered ecosystems and their list', () => {
-    const md = renderSummary({
+    const md = jobSummary({
       ...BASE,
       coverage: {
         sca: { ...FULL_COVERAGE.sca!, coveredEcosystems: ['npm'], uncoveredEcosystems: ['golang', 'rust'] },
@@ -304,20 +520,20 @@ describe('renderSummary — Analysis coverage', () => {
   it('omits advisoryDb when absent', () => {
     const sca = { ...FULL_COVERAGE.sca! };
     delete (sca as { advisoryDbIngestedAt?: string }).advisoryDbIngestedAt;
-    const md = renderSummary({ ...BASE, coverage: { sca } });
+    const md = jobSummary({ ...BASE, coverage: { sca } });
     expect(md).toContain('- SCA: status=ok');
     expect(md).not.toContain('advisoryDb=');
   });
 
   it('caps long lists at 10 items and reports the overflow count', () => {
     const many = Array.from({ length: 13 }, (_, i) => `eco-${String(i)}`);
-    const md = renderSummary({ ...BASE, coverage: { sca: { ...FULL_COVERAGE.sca!, observedEcosystems: many } } });
+    const md = jobSummary({ ...BASE, coverage: { sca: { ...FULL_COVERAGE.sca!, observedEcosystems: many } } });
     expect(md).toContain('observed=eco-0, eco-1, eco-2, eco-3, eco-4, eco-5, eco-6, eco-7, eco-8, eco-9, ... +3 more');
     expect(md).not.toContain('eco-10');
   });
 
   it('revalidates list tokens at render time, dropping invalid entries and deduping', () => {
-    const md = renderSummary({
+    const md = jobSummary({
       ...BASE,
       coverage: {
         knowledge: {
@@ -333,7 +549,7 @@ describe('renderSummary — Analysis coverage', () => {
   });
 
   it('renders partial coverage with only the present sub-block', () => {
-    const md = renderSummary({
+    const md = jobSummary({
       ...BASE,
       coverage: { diagnostics: { candidatesParsed: 1, candidatesDropped: 0, lineRangesAdjusted: 0 } },
     });
@@ -344,14 +560,14 @@ describe('renderSummary — Analysis coverage', () => {
   });
 
   it('exposes no paths, symbols, advisory names, content or secrets in the coverage section', () => {
-    const block = coverageBlock(renderSummary({ ...BASE, coverage: FULL_COVERAGE }));
+    const block = coverageBlock(jobSummary({ ...BASE, coverage: FULL_COVERAGE }));
     expect(block).not.toMatch(/src\/|\.ts\b|package-lock|filteredDiff|relatedContext|Bearer|api-key/i);
     expect(block).not.toMatch(/GHSA-|CVE-/);
   });
 
   it('is deterministic for identical coverage input', () => {
-    expect(renderSummary({ ...BASE, coverage: FULL_COVERAGE })).toBe(
-      renderSummary({ ...BASE, coverage: FULL_COVERAGE }),
+    expect(jobSummary({ ...BASE, coverage: FULL_COVERAGE })).toBe(
+      jobSummary({ ...BASE, coverage: FULL_COVERAGE }),
     );
   });
 });
@@ -415,7 +631,7 @@ describe('renderSummary — Impact out-of-diff', () => {
 });
 
 describe('renderSummary — thread read unavailable', () => {
-  it('renders the fixed warning, unavailable row and degraded flag', () => {
+  it('renders the fixed warning and unavailable row without the degraded flag in the PR comment', () => {
     const md = renderSummary({
       ...BASE,
       publish: { threadsReadAvailable: false, threadsRead: 7, inlinePosted: 0, publishDegraded: true },
@@ -426,6 +642,17 @@ describe('renderSummary — thread read unavailable', () => {
     );
     expect(md).toContain('| Threads read | unavailable |');
     expect(md).not.toContain('| Threads read | 7 |');
+    expect(md).not.toContain('Publication degraded');
+  });
+
+  it('keeps the degraded flag in the job summary for technical diagnosis', () => {
+    const md = renderSummary(
+      {
+        ...BASE,
+        publish: { threadsReadAvailable: false, threadsRead: 7, inlinePosted: 0, publishDegraded: true },
+      },
+      { audience: 'job-summary' },
+    );
     expect(md).toContain('| Publication degraded | yes |');
   });
 

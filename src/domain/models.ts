@@ -115,6 +115,11 @@ export interface ReviewPlan {
   readonly outOfDiffFindings: readonly Finding[];
   /** Open threads to resolve or close. */
   readonly toResolve: readonly ExistingThread[];
+  /**
+   * Open threads intentionally kept because an active finding still targets the same file and
+   * line/rule with a different fingerprint (for example the analysis reworded the finding).
+   */
+  readonly retainedThreads: readonly ExistingThread[];
   /** Fingerprints skipped because an open thread already exists. */
   readonly duplicatesSkipped: readonly string[];
   /** Fingerprints that exceeded `max-inline-comments`. */

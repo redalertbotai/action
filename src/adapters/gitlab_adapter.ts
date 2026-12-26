@@ -206,11 +206,12 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
     return { posted, degraded };
   }
 
-  async resolveThread(pr: PrRef, thread: ExistingThread, headSha: string): Promise<ResolveOutcome> {
+  async resolveThread(pr: PrRef, thread: ExistingThread): Promise<ResolveOutcome> {
     if (!this.writable) {
       return 'skipped';
     }
     if (thread.threadId === undefined) {
+      this.logger.warn('Native thread resolution unavailable (missing discussion id); leaving thread open.');
       return 'skipped';
     }
 
@@ -222,11 +223,16 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
     if (resolved.status === 200) {
       return 'resolved';
     }
-    if (resolved.status === 403 || resolved.status === 404) {
-      return this.replyResolved(pr, thread, headSha);
+    if (resolved.status === 403) {
+      this.disableWrites();
+      this.logger.warn('Native thread resolution forbidden (status 403); leaving thread open.');
+      return 'skipped';
     }
-    if (resolved.status >= 500) {
-      return this.replyResolved(pr, thread, headSha);
+    if (resolved.status === 404 || resolved.status >= 500) {
+      this.logger.warn(
+        `Native thread resolution failed (status ${String(resolved.status)}); leaving thread open.`,
+      );
+      return 'skipped';
     }
     throw new ActionError(ActionErrorCode.VALIDATION, 'gitlab: unexpected status resolving discussion');
   }
@@ -411,31 +417,6 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
     }
     this.fallbackFindings.push({ path: comment.path, line: comment.line, body: comment.body });
     return 'degraded';
-  }
-
-  private async replyResolved(
-    pr: PrRef,
-    thread: ExistingThread,
-    headSha: string,
-  ): Promise<ResolveOutcome> {
-    if (thread.threadId === undefined) {
-      return 'skipped';
-    }
-    const shortSha = headSha.slice(0, 7);
-    const body = `Resolved in commit ${shortSha}\n\n${formatFindingMarker(thread.fingerprint, thread.ruleId)}`;
-    const result = await this.call(pr, {
-      method: 'POST',
-      path: this.discussionPath(pr, thread.threadId, '/notes'),
-      form: `body=${encodeURIComponent(body)}`,
-    });
-    if (result.status === 201 || result.status === 200) {
-      return 'replied';
-    }
-    if (result.status === 403) {
-      this.disableWrites();
-      return 'skipped';
-    }
-    return 'skipped';
   }
 
   /** Appends queued fallback findings to the summary body once per run. */

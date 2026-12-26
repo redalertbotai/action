@@ -21,8 +21,15 @@ interface Call {
   readonly init: RequestInit;
 }
 
-function makeLogger(): Logger & { info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn> } {
-  return { info: vi.fn(), warn: vi.fn() };
+type TestLogger = Logger & {
+  info: ReturnType<typeof vi.fn>;
+  warn: ReturnType<typeof vi.fn>;
+};
+
+function makeLogger(): { logger: TestLogger; info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn> } {
+  const info = vi.fn();
+  const warn = vi.fn();
+  return { logger: { info, warn }, info, warn };
 }
 
 function response(status: number, body: string, headers: Record<string, string> = {}): Response {
@@ -50,18 +57,20 @@ const pr: PrRef = { owner: 'group', repo: 'proj', number: 5 };
 
 function makeAdapter(fetchImpl: FetchLike, env: { CI_COMMIT_SHA?: string; CI_MERGE_REQUEST_DIFF_BASE_SHA?: string } = {}): {
   adapter: GitLabProviderAdapter;
-  logger: Logger & { info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn> };
+  logger: TestLogger;
+  info: ReturnType<typeof vi.fn>;
+  warn: ReturnType<typeof vi.fn>;
 } {
-  const logger = makeLogger();
+  const harness = makeLogger();
   const adapter = new GitLabProviderAdapter({
     baseUrl: 'https://gitlab.example.com/api/v4',
     token: 'secret-token',
     authHeader: 'PRIVATE-TOKEN',
     fetch: fetchImpl,
-    logger,
+    logger: harness.logger,
     env,
   });
-  return { adapter, logger };
+  return { adapter, logger: harness.logger, info: harness.info, warn: harness.warn };
 }
 
 function planWith(inlineComments: readonly InlineComment[]): ReviewPlan {
@@ -69,6 +78,7 @@ function planWith(inlineComments: readonly InlineComment[]): ReviewPlan {
     inlineComments,
     outOfDiffFindings: [],
     toResolve: [],
+    retainedThreads: [],
     duplicatesSkipped: [],
     overflowToSummary: [],
     decision: 'COMMENT',
@@ -298,36 +308,67 @@ describe('GitLabProviderAdapter.resolveThread', () => {
     const { fetch, calls } = routedFetch(() => response(200, '{}'));
     const { adapter } = makeAdapter(fetch);
 
-    const outcome = await adapter.resolveThread(pr, thread, 'c'.repeat(40));
+    const outcome = await adapter.resolveThread(pr, thread);
 
     expect(outcome).toBe('resolved');
     expect(calls[0]?.url).toContain('/discussions/disc-bot-1?resolved=true');
     expect(calls[0]?.init.method).toBe('PUT');
   });
 
-  it('replies with a resolution marker when native resolve fails (404)', async () => {
+  it('leaves the discussion open when native resolve fails (404)', async () => {
     const { fetch, calls } = routedFetch((call) => {
       if (call.init.method === 'PUT') return response(404, '');
       return response(201, '{}');
     });
-    const { adapter } = makeAdapter(fetch);
+    const { adapter, warn } = makeAdapter(fetch);
 
-    const outcome = await adapter.resolveThread(pr, thread, 'cccccccccccccccccccccccccccccccccccccccc');
+    const outcome = await adapter.resolveThread(pr, thread);
 
-    expect(outcome).toBe('replied');
-    const post = calls.find((c) => c.init.method === 'POST');
-    const replyBody = post?.init.body;
-    expect(typeof replyBody === 'string' ? decodeURIComponent(replyBody) : '').toContain('Resolved in commit ccccccc');
+    expect(outcome).toBe('skipped');
+    expect(calls.some((c) => c.init.method === 'POST')).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      'Native thread resolution failed (status 404); leaving thread open.',
+    );
+  });
+
+  it('leaves the discussion open on transient failure (5xx)', async () => {
+    const { fetch, calls } = routedFetch(() => response(503, ''));
+    const { adapter, warn } = makeAdapter(fetch);
+
+    const outcome = await adapter.resolveThread(pr, thread);
+
+    expect(outcome).toBe('skipped');
+    expect(calls.some((c) => c.init.method === 'POST')).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      'Native thread resolution failed (status 503); leaving thread open.',
+    );
+  });
+
+  it('disables writes and leaves the discussion open on 403', async () => {
+    const { fetch, calls } = routedFetch(() => response(403, ''));
+    const { adapter, warn } = makeAdapter(fetch);
+
+    const outcome = await adapter.resolveThread(pr, thread);
+
+    expect(outcome).toBe('skipped');
+    expect(adapter.canWrite).toBe(false);
+    expect(calls.some((c) => c.init.method === 'POST')).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      'Native thread resolution forbidden (status 403); leaving thread open.',
+    );
   });
 
   it('skips when the thread has no threadId', async () => {
     const { fetch } = routedFetch(() => response(200, '{}'));
-    const { adapter } = makeAdapter(fetch);
+    const { adapter, warn } = makeAdapter(fetch);
     const { threadId, ...rest } = thread;
     void threadId;
     const orphan: ExistingThread = rest;
 
-    expect(await adapter.resolveThread(pr, orphan, 'c'.repeat(40))).toBe('skipped');
+    expect(await adapter.resolveThread(pr, orphan)).toBe('skipped');
+    expect(warn).toHaveBeenCalledWith(
+      'Native thread resolution unavailable (missing discussion id); leaving thread open.',
+    );
   });
 });
 

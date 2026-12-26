@@ -35,7 +35,7 @@ export interface PlannerInput {
   readonly maxInlineComments: number;
   readonly autoResolve: boolean;
   readonly failOn: FailOn;
-  /** Head commit SHA; kept in the input for the adapter's `Resolved in commit` reply. */
+  /** Head commit SHA; forwarded to adapters for compatibility with the resolver signature. */
   readonly headSha: string;
 }
 
@@ -128,6 +128,22 @@ function buildInlineBody(finding: Finding): string {
 }
 
 /**
+ * Returns `true` when an active finding still targets the same issue as an existing thread even
+ * though the fingerprint changed (same file and same line, or same file and same rule id).
+ */
+function targetsSameIssue(thread: ExistingThread, finding: Finding): boolean {
+  if (thread.file === undefined || finding.file === undefined || thread.file !== finding.file) {
+    return false;
+  }
+  if (thread.line !== undefined && finding.line !== undefined && thread.line === finding.line) {
+    return true;
+  }
+  return (
+    thread.ruleId !== undefined && finding.ruleId !== undefined && thread.ruleId === finding.ruleId
+  );
+}
+
+/**
  * Computes the publication plan for one review run.
  *
  * Classification, applied in order to each active finding without an open thread:
@@ -136,6 +152,9 @@ function buildInlineBody(finding: Finding): string {
  *  3. Otherwise (file missing, line outside the hunk) → `outOfDiffFindings`.
  *  4. Within the eligible set but beyond `maxInlineComments` → `overflowToSummary`.
  * Open threads whose fingerprint is no longer active → `toResolve`, only when `autoResolve` is set.
+ * An open thread is retained instead of resolved when an active finding still targets the same
+ * file and line/rule with a different fingerprint, avoiding false "resolved" states on unstable
+ * fingerprints.
  *
  * Deterministic: identical input always yields an identical plan.
  */
@@ -188,11 +207,17 @@ export function planReview(input: PlannerInput): ReviewPlan {
   }
 
   const toResolve: ExistingThread[] = [];
+  const retainedThreads: ExistingThread[] = [];
   if (input.autoResolve) {
     for (const thread of input.existingThreads) {
-      if (!thread.resolved && !activeFingerprints.has(thread.fingerprint)) {
-        toResolve.push(thread);
+      if (thread.resolved || activeFingerprints.has(thread.fingerprint)) {
+        continue;
       }
+      if (activeFindings.some((finding) => targetsSameIssue(thread, finding))) {
+        retainedThreads.push(thread);
+        continue;
+      }
+      toResolve.push(thread);
     }
   }
 
@@ -213,6 +238,7 @@ export function planReview(input: PlannerInput): ReviewPlan {
     inlineComments,
     outOfDiffFindings,
     toResolve,
+    retainedThreads,
     duplicatesSkipped,
     overflowToSummary,
     decision,

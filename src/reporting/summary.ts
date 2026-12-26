@@ -1,8 +1,17 @@
-import type { AnalysisCoverage } from '../domain/analysis_coverage.js';
+import type { AnalysisCoverage, ScaCoverage } from '../domain/analysis_coverage.js';
 import { MAX_COVERAGE_LIST_ITEMS } from '../domain/analysis_coverage.js';
 import { REVIEW_SUMMARY_MARKER } from '../domain/fingerprint.js';
 import { sanitizeFindingField } from '../domain/finding_text.js';
 import type { Finding, GitProviderName, NewReviewDecision, Severity } from '../domain/models.js';
+
+/** Audience for a rendered summary. The public PR comment omits internal engine telemetry. */
+export type SummaryAudience = 'pr' | 'job-summary';
+
+/** Rendering options for {@link renderSummary}. Defaults to the public PR comment audience. */
+export interface SummaryOptions {
+  /** `pr` (default) renders the public comment; `job-summary` keeps detailed diagnostics. */
+  readonly audience?: SummaryAudience | undefined;
+}
 
 /** Counters describing how a review run was published. All optional; omitted rows are not rendered. */
 export interface PublishMetrics {
@@ -68,8 +77,72 @@ const MAX_LISTED_FILES = 50;
  */
 const COVERAGE_TOKEN = /^[A-Za-z0-9_.:-]{1,64}$/;
 
-/** Renders a compact, deterministic coverage list: sanitized tokens, deduped, capped, overflow marked. */
-function formatCoverageList(values: readonly string[] | undefined): string {
+/** Friendly labels for internal security surface categories shown in the public PR comment. */
+const SURFACE_CATEGORY_LABELS: ReadonlyMap<string, string> = new Map([
+  ['secrets_logs', 'Secrets & Logging'],
+  ['filesystem', 'Filesystem'],
+  ['unbounded_file_read', 'Resource & File Limits'],
+  ['unsafe_file_write', 'File Writes'],
+  ['sql_templates_deser', 'SQL, Templates & Deserialization'],
+  ['http_client', 'Outbound HTTP / SSRF'],
+  ['subprocess', 'Command Execution'],
+  ['cicd_containers', 'CI/CD & Containers'],
+]);
+
+/** Friendly labels for internal stack identifiers shown in the public PR comment. */
+const STACK_LABELS: ReadonlyMap<string, string> = new Map([
+  ['go', 'Go'],
+  ['golang', 'Go'],
+  ['java', 'Java'],
+  ['java-spring', 'Java (Spring)'],
+  ['spring', 'Java (Spring)'],
+  ['spring-boot', 'Java (Spring)'],
+  ['kotlin', 'Kotlin'],
+  ['node', 'Node.js'],
+  ['nodejs', 'Node.js'],
+  ['node-js', 'Node.js'],
+  ['typescript', 'TypeScript'],
+  ['javascript', 'JavaScript'],
+  ['python', 'Python'],
+  ['django', 'Python (Django)'],
+  ['flask', 'Python (Flask)'],
+  ['fastapi', 'Python (FastAPI)'],
+  ['php', 'PHP'],
+  ['laravel', 'PHP (Laravel)'],
+  ['ruby', 'Ruby'],
+  ['rails', 'Ruby (Rails)'],
+  ['rust', 'Rust'],
+  ['dotnet', '.NET'],
+  ['csharp', 'C#'],
+  ['react', 'React'],
+  ['angular', 'Angular'],
+  ['vue', 'Vue'],
+  ['nextjs', 'Next.js'],
+]);
+
+const LABEL_ACRONYMS: ReadonlySet<string> = new Set([
+  'api',
+  'sql',
+  'http',
+  'https',
+  'ssrf',
+  'ci',
+  'cd',
+  'os',
+  'url',
+  'xss',
+  'rce',
+  'jwt',
+  'tls',
+  'ssl',
+  'csv',
+  'xml',
+  'json',
+  'yaml',
+]);
+
+/** Dedupes, validates and orders coverage tokens without applying the display cap. */
+function validCoverageTokens(values: readonly string[] | undefined): string[] {
   const seen = new Set<string>();
   const valid: string[] = [];
   for (const value of values ?? []) {
@@ -79,6 +152,12 @@ function formatCoverageList(values: readonly string[] | undefined): string {
     seen.add(value);
     valid.push(value);
   }
+  return valid;
+}
+
+/** Renders a compact, deterministic coverage list: sanitized tokens, deduped, capped, overflow marked. */
+function formatCoverageList(values: readonly string[] | undefined): string {
+  const valid = validCoverageTokens(values);
   if (valid.length === 0) {
     return 'none';
   }
@@ -86,6 +165,114 @@ function formatCoverageList(values: readonly string[] | undefined): string {
   const overflow = valid.length - shown.length;
   const rendered = shown.join(', ');
   return overflow > 0 ? `${rendered}, ... +${String(overflow)} more` : rendered;
+}
+
+/** Humanizes an unknown internal token into a readable label (e.g. `custom_rule` -> `Custom Rule`). */
+function humanizeToken(token: string): string {
+  return token
+    .split(/[_-]+/)
+    .filter((part) => part.length > 0)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      return LABEL_ACRONYMS.has(lower)
+        ? lower.toUpperCase()
+        : `${lower.charAt(0).toUpperCase()}${lower.slice(1)}`;
+    })
+    .join(' ');
+}
+
+function surfaceCategoryLabel(token: string): string {
+  return SURFACE_CATEGORY_LABELS.get(token.toLowerCase()) ?? humanizeToken(token);
+}
+
+function stackLabel(token: string): string {
+  return STACK_LABELS.get(token.toLowerCase().replace(/_/g, '-')) ?? humanizeToken(token);
+}
+
+/**
+ * Formats a friendly label list: re-validates tokens, maps to labels, dedupes, caps at the display
+ * limit and marks overflow. Returns `undefined` when no valid token remains.
+ */
+function formatFriendlyList(
+  values: readonly string[] | undefined,
+  labelFor: (token: string) => string,
+): string | undefined {
+  const seenLabels = new Set<string>();
+  const labels: string[] = [];
+  for (const token of validCoverageTokens(values)) {
+    const label = labelFor(token);
+    if (seenLabels.has(label)) {
+      continue;
+    }
+    seenLabels.add(label);
+    labels.push(label);
+  }
+  if (labels.length === 0) {
+    return undefined;
+  }
+  const shown = labels.slice(0, MAX_COVERAGE_LIST_ITEMS);
+  const overflow = labels.length - shown.length;
+  const rendered = shown.join(', ');
+  return overflow > 0 ? `${rendered}, ... +${String(overflow)} more` : rendered;
+}
+
+/** Renders developer-facing dependency notes for the public PR comment, omitting internal details. */
+function prDependencyLines(sca: ScaCoverage): string[] {
+  if (sca.status === 'skipped' || sca.manifests === 0) {
+    return ['- Dependencies: No dependency manifests modified in this PR'];
+  }
+  if (sca.status === 'degraded') {
+    return ['- Dependencies: Dependency advisory check temporarily unavailable'];
+  }
+  if (sca.status === 'disabled') {
+    return ['- Dependencies: Dependency advisory check is disabled'];
+  }
+  const uncovered = validCoverageTokens(sca.uncoveredEcosystems);
+  const shown = uncovered.slice(0, MAX_COVERAGE_LIST_ITEMS);
+  const lines = shown.map(
+    (ecosystem) =>
+      `- Dependencies: Dependency manifest detected (${ecosystem}); automated SCA advisory lookup is not yet available for this ecosystem`,
+  );
+  const overflow = uncovered.length - shown.length;
+  if (overflow > 0) {
+    lines.push(`- Dependencies: ... +${String(overflow)} more uncovered ecosystem(s)`);
+  }
+  return lines;
+}
+
+/**
+ * Renders the public `### Analysis coverage` block for the PR comment. Only developer-facing
+ * information is shown: friendly stack labels, translated security vectors and objective dependency
+ * notes. Internal engine/parser counters, supported-ecosystem lists and generic coverage warnings
+ * are never published here; they stay in the job summary and Actions logs.
+ */
+function prCoverageSection(coverage: AnalysisCoverage | undefined): string[] {
+  if (coverage === undefined) {
+    return [];
+  }
+  const bullets: string[] = [];
+
+  const knowledge = coverage.knowledge;
+  if (knowledge !== undefined) {
+    const stacks = formatFriendlyList(knowledge.checklists?.stackIds, stackLabel);
+    if (stacks !== undefined) {
+      bullets.push(`- Stacks: ${stacks}`);
+    }
+    const vectors = formatFriendlyList(knowledge.surfaceCategories, surfaceCategoryLabel);
+    if (vectors !== undefined) {
+      bullets.push(`- Security vectors evaluated: ${vectors}`);
+    }
+  }
+
+  const sca = coverage.sca;
+  if (sca !== undefined) {
+    bullets.push(...prDependencyLines(sca));
+  }
+
+  if (bullets.length === 0) {
+    return [];
+  }
+  return ['### Analysis coverage', '', ...bullets, ''];
 }
 
 /** Counts active findings per severity. Inactive findings are ignored. */
@@ -127,7 +314,8 @@ function fileSection(title: string, files: readonly string[]): string[] {
 }
 
 /** Renders a deterministic markdown summary. Contains only counts and file names, never diff content. */
-export function renderSummary(input: SummaryInput): string {
+export function renderSummary(input: SummaryInput, options: SummaryOptions = {}): string {
+  const audience: SummaryAudience = options.audience ?? 'pr';
   const lines: string[] = [REVIEW_SUMMARY_MARKER, '## Red Alert Bot review', ''];
   const providerLabel = providerDisplayName(input.provider);
   if (providerLabel !== undefined) {
@@ -166,9 +354,9 @@ export function renderSummary(input: SummaryInput): string {
     );
   }
 
-  lines.push(...coverageSection(input.coverage));
+  lines.push(...(audience === 'pr' ? prCoverageSection(input.coverage) : detailedCoverageSection(input.coverage)));
   lines.push(...outOfDiffSection(input.outOfDiffFindings ?? []));
-  lines.push(...publishSection(input.publish));
+  lines.push(...publishSection(input.publish, audience));
   lines.push(...unlockSection(input.unlock));
   lines.push(...fileSection('Ignored files', input.excludedFiles));
   lines.push(...fileSection('Truncated files', input.truncatedFiles));
@@ -191,11 +379,11 @@ function contextSection(
 }
 
 /**
- * Renders the compact `### Analysis coverage` block. Only safe counters, booleans, enums and short
- * token lists are emitted; paths, symbols, content, advisory names and secrets are never included.
- * The section is omitted entirely when no sub-block is present.
+ * Renders the detailed `### Analysis coverage` block for the internal job summary. Only safe
+ * counters, booleans, enums and short token lists are emitted; paths, symbols, content, advisory
+ * names and secrets are never included. The section is omitted entirely when no sub-block is present.
  */
-function coverageSection(coverage: AnalysisCoverage | undefined): string[] {
+function detailedCoverageSection(coverage: AnalysisCoverage | undefined): string[] {
   if (coverage === undefined) {
     return [];
   }
@@ -306,8 +494,8 @@ function unlockSection(unlock: BlockingUnlockSummary | undefined): string[] {
   ];
 }
 
-/** Renders the publication counters, omitting absent values. */
-function publishSection(metrics: PublishMetrics | undefined): string[] {
+/** Renders the publication counters, omitting absent values (and the internal degraded flag for PRs). */
+function publishSection(metrics: PublishMetrics | undefined, audience: SummaryAudience): string[] {
   if (metrics === undefined) {
     return [];
   }
@@ -327,7 +515,7 @@ function publishSection(metrics: PublishMetrics | undefined): string[] {
   add('Out-of-diff findings posted', metrics.outOfDiffPosted);
   add('Duplicates skipped', metrics.duplicatesSkipped);
   add('Threads resolved', metrics.threadsResolved);
-  if (metrics.publishDegraded !== undefined) {
+  if (metrics.publishDegraded !== undefined && audience !== 'pr') {
     rows.push(`| Publication degraded | ${metrics.publishDegraded ? 'yes' : 'no'} |`);
   }
   if (rows.length === 0) {
