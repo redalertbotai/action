@@ -302,6 +302,8 @@ export interface AnalysisExistingThread {
   readonly filePath: string;
   readonly ruleId: string;
   readonly status: 'RESOLVED' | 'UNRESOLVED';
+  /** Optional 1-based thread line used by the API to disambiguate same file/rule threads. */
+  readonly startLine?: number;
   readonly developerReply?: string;
 }
 

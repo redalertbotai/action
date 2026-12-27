@@ -104,9 +104,16 @@ describe('AnalysisExistingThread', () => {
     developerReply: 'Will fix.',
   };
 
-  it('serializes exactly the five API contract fields', () => {
+  it('serializes exactly the five API contract fields when startLine is absent', () => {
     expect(Object.keys(JSON.parse(JSON.stringify(thread)) as Record<string, unknown>).sort()).toEqual(
       ['developerReply', 'filePath', 'fingerprint', 'ruleId', 'status'].sort(),
+    );
+  });
+
+  it('serializes the optional startLine in camelCase', () => {
+    const withLine: AnalysisExistingThread = { ...thread, startLine: 12 };
+    expect(Object.keys(JSON.parse(JSON.stringify(withLine)) as Record<string, unknown>).sort()).toEqual(
+      ['developerReply', 'filePath', 'fingerprint', 'ruleId', 'startLine', 'status'].sort(),
     );
   });
 });

@@ -275,6 +275,11 @@ function summarize(body: string, maxChars: number): string {
   return (firstLine ?? '').slice(0, maxChars);
 }
 
+/** Accepts only a reliable 1-based line; anything else is omitted. */
+function validLine(line: number | null | undefined): number | undefined {
+  return typeof line === 'number' && Number.isInteger(line) && line >= 1 ? line : undefined;
+}
+
 /**
  * Maps normalized threads to one `ExistingThread` per fingerprint found in the bot root comment.
  * The root must be authored by the configured bot and carry the hidden marker; replies are
@@ -301,6 +306,8 @@ function toExistingThreads(
     const developerReply =
       lastHuman === undefined ? undefined : sanitizeDeveloperReply(lastHuman, MAX_REPLY_CHARS);
     const bodySummary = summarize(root.body, MAX_SUMMARY_CHARS);
+    // A root carrying several findings cannot attribute its line unambiguously to each one.
+    const line = markers.length === 1 ? validLine(thread.line) : undefined;
     for (const marker of markers) {
       result.push({
         fingerprint: marker.fingerprint,
@@ -310,7 +317,7 @@ function toExistingThreads(
         ...(thread.threadId !== undefined ? { threadId: thread.threadId } : {}),
         ...(thread.commentId !== undefined ? { commentId: thread.commentId } : {}),
         ...(thread.path !== undefined ? { file: thread.path } : {}),
-        ...(thread.line !== null ? { line: thread.line } : {}),
+        ...(line !== undefined ? { line } : {}),
         ...(developerReply !== undefined && developerReply.length > 0
           ? { developerReply }
           : {}),

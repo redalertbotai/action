@@ -13,6 +13,10 @@ All notable changes to this project are documented in this file. The format foll
 - `POST /v1/analyses/pr?forceReanalyze=true` for re-request and thread events; GraphQL
   `existingThreads[]` now carries `status` (`RESOLVED`/`UNRESOLVED`) and the sanitized latest
   `developerReply` (up to 4000 chars).
+- Optional `existingThreads[].startLine` (positive 1-based integer, camelCase) is sent to
+  `POST /v1/analyses/pr` when the existing thread line is available and unambiguous, so the API
+  can disambiguate threads sharing the same `ruleId` and `filePath` and reuse fingerprints stably;
+  threads without a reliable line keep the previous payload.
 - `min-severity-to-block`, `auto-approve-when-clean`, `unlock-mode` and `bot-login` inputs; when
   no blocking findings remain and the bot has an active `CHANGES_REQUESTED` review, the action
   submits an `APPROVE` review (including when non-blocking `LOW` findings are still published) or
