@@ -47,8 +47,11 @@ jobs:
 The workflow guard avoids loops: `review_requested` runs only when the requested reviewer matches
 `bot-login` (configure it in repository variables as `REDALERT_BOT_LOGIN`), and forces a fresh backend attempt (`POST /v1/analyses/pr?forceReanalyze=true`) even
 for an already analyzed commit, sending `existingThreads[]` with `status`
-(`RESOLVED`/`UNRESOLVED`) and the latest `developerReply` so the engine can re-evaluate resolved or
-contested threads. The action also guards `pull_request_review_thread` payloads (only threads
+(`RESOLVED`/`UNRESOLVED`), the latest `developerReply`, and the optional `startLine` whenever the
+thread line is available and unambiguous (used to disambiguate threads with the same `ruleId` and
+`filePath` and to reuse fingerprints stably; omitted for root comments carrying multiple findings
+or when no reliable positive line is known) so the engine can re-evaluate resolved or contested
+threads. The action also guards `pull_request_review_thread` payloads (only threads
 written by the configured bot and carrying the hidden `<!-- rca-finding: ... -->` marker are
 processed); GitHub Actions does not
 expose that webhook as a native workflow trigger, so wire it through `repository_dispatch` or an

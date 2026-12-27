@@ -146,6 +146,37 @@ describe('GitLabProviderAdapter.readThreads', () => {
     ]);
   });
 
+  it('omits line when the bot note carries multiple finding markers', async () => {
+    const body = JSON.stringify([
+      {
+        id: 'disc-multi',
+        resolved: false,
+        notes: [
+          {
+            id: 202,
+            resolvable: true,
+            resolved: false,
+            body: [
+              '[HIGH] Two findings',
+              '<!-- rca-finding: fp-one ruleId=SEC-SQLI -->',
+              '<!-- rca-finding: fp-two ruleId=SEC-XSS -->',
+            ].join('\n'),
+            position: { new_path: 'src/db.ts', new_line: 42 },
+          },
+        ],
+      },
+    ]);
+    const { fetch } = routedFetch(() => response(200, body, { 'X-Next-Page': '' }));
+    const { adapter } = makeAdapter(fetch);
+
+    const threads = await adapter.readThreads(pr);
+
+    expect(threads.map((thread) => thread.fingerprint)).toEqual(['fp-one', 'fp-two']);
+    for (const thread of threads) {
+      expect(thread).not.toHaveProperty('line');
+    }
+  });
+
   it('encodes owner/repo as a project id', async () => {
     const { fetch, calls } = routedFetch(() => response(200, '[]', { 'X-Next-Page': '' }));
     const { adapter } = makeAdapter(fetch);

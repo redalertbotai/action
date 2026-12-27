@@ -96,6 +96,11 @@ function sanitizeDeveloperReply(body: string, maxChars: number): string {
   return body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, maxChars);
 }
 
+/** Accepts only a reliable 1-based line; anything else is omitted. */
+function validLine(line: number | null | undefined): number | undefined {
+  return typeof line === 'number' && Number.isInteger(line) && line >= 1 ? line : undefined;
+}
+
 /** First non-empty line of a note body, hidden markers removed, capped in length. */
 function summarize(body: string, maxChars: number): string {
   const visible = body.replace(/<!--[\s\S]*?-->/g, '');
@@ -364,11 +369,13 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
     }
     const resolved = discussion.resolved ?? notes.some((note) => note.resolvable === true && note.resolved !== true);
     const path = firstBot.position?.new_path;
-    const line = firstBot.position?.new_line;
     const bodySummary = summarize(firstBot.body ?? '', MAX_SUMMARY_CHARS);
+    const markers = parseFindingMarkers(firstBot.body ?? undefined);
+    // A root carrying several findings cannot attribute its line unambiguously to each one.
+    const line = markers.length === 1 ? validLine(firstBot.position?.new_line) : undefined;
 
     const result: ExistingThread[] = [];
-    for (const marker of parseFindingMarkers(firstBot.body ?? undefined)) {
+    for (const marker of markers) {
       result.push({
         fingerprint: marker.fingerprint,
         threadId: discussion.id,
@@ -377,7 +384,7 @@ export class GitLabProviderAdapter implements GitProviderAdapter {
         ...(marker.ruleId !== undefined ? { ruleId: marker.ruleId } : {}),
         ...(typeof firstBot.id === 'number' ? { commentId: firstBot.id } : {}),
         ...(path !== undefined ? { file: path } : {}),
-        ...(typeof line === 'number' ? { line } : {}),
+        ...(line !== undefined ? { line } : {}),
         ...(developerReply !== undefined && developerReply.length > 0
           ? { developerReply }
           : {}),

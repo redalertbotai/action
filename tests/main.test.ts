@@ -603,6 +603,58 @@ describe('runAction', () => {
     ]);
   });
 
+  it('sends a positive thread line as camelCase startLine and omits it when unavailable', async () => {
+    const threads: ExistingThread[] = [
+      {
+        fingerprint: 'fp-with-line',
+        file: 'src/app.ts',
+        ruleId: 'SEC-SQLI',
+        line: 12,
+        resolved: false,
+        bodySummary: 'Prior finding',
+      },
+      {
+        fingerprint: 'fp-without-line',
+        file: 'src/app.ts',
+        ruleId: 'SEC-OTHER',
+        resolved: false,
+        bodySummary: 'Prior finding',
+      },
+    ];
+    const git = makeGitProvider({ threads });
+    let body: unknown;
+    const capturingFetch: FetchLike = (_url, init) => {
+      body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      return Promise.resolve(
+        jsonResponse({ analysisUuid: 'uuid-line', status: 'COMPLETED', findings: [] }),
+      );
+    };
+    const { deps } = makeDeps({ gitProvider: git.provider, fetch: capturingFetch });
+
+    await runAction(deps);
+
+    const existingThreads = (body as { existingThreads: Array<Record<string, unknown>> })
+      .existingThreads;
+    expect(existingThreads).toEqual([
+      {
+        fingerprint: 'fp-with-line',
+        filePath: 'src/app.ts',
+        ruleId: 'SEC-SQLI',
+        status: 'UNRESOLVED',
+        startLine: 12,
+      },
+      {
+        fingerprint: 'fp-without-line',
+        filePath: 'src/app.ts',
+        ruleId: 'SEC-OTHER',
+        status: 'UNRESOLVED',
+      },
+    ]);
+    expect(existingThreads[0]).toHaveProperty('startLine', 12);
+    expect(existingThreads[0]).not.toHaveProperty('start_line');
+    expect(JSON.stringify(existingThreads)).not.toContain('"startLine":null');
+  });
+
   it('sends UNKNOWN metadata for legacy threads without file or ruleId', async () => {
     const thread: ExistingThread = {
       fingerprint: 'fp-legacy',
@@ -1681,6 +1733,54 @@ describe('API contract mapping', () => {
     expect(mapped[1]?.status).toBe('UNRESOLVED');
     expect(mapped[0]?.filePath).toBe('UNKNOWN');
     expect(mapped[0]?.ruleId).toBe('UNKNOWN');
+  });
+
+  it('maps only positive integer thread lines to startLine', () => {
+    const threads: ExistingThread[] = [
+      {
+        fingerprint: 'fp-valid',
+        file: 'src/app.ts',
+        ruleId: 'SEC-SQLI',
+        line: 5,
+        resolved: false,
+        bodySummary: '',
+      },
+      { fingerprint: 'fp-absent', resolved: false, bodySummary: '' },
+      { fingerprint: 'fp-zero', line: 0, resolved: false, bodySummary: '' },
+      { fingerprint: 'fp-negative', line: -2, resolved: false, bodySummary: '' },
+      { fingerprint: 'fp-fraction', line: 1.5, resolved: false, bodySummary: '' },
+      { fingerprint: 'fp-nan', line: Number.NaN, resolved: false, bodySummary: '' },
+      {
+        fingerprint: 'fp-infinite',
+        line: Number.POSITIVE_INFINITY,
+        resolved: false,
+        bodySummary: '',
+      },
+      {
+        fingerprint: 'fp-null',
+        line: null as unknown as number,
+        resolved: false,
+        bodySummary: '',
+      },
+    ];
+
+    const mapped = toAnalysisThreads(threads);
+
+    expect(mapped[0]).toMatchObject({
+      fingerprint: 'fp-valid',
+      filePath: 'src/app.ts',
+      ruleId: 'SEC-SQLI',
+      status: 'UNRESOLVED',
+      startLine: 5,
+    });
+    expect(Object.keys(mapped[0] ?? {}).sort()).toEqual(
+      ['filePath', 'fingerprint', 'ruleId', 'startLine', 'status'].sort(),
+    );
+    for (const item of mapped.slice(1)) {
+      expect(item).not.toHaveProperty('startLine');
+      expect(item).not.toHaveProperty('start_line');
+    }
+    expect(JSON.stringify(mapped)).not.toContain('"startLine":null');
   });
 
   it('truncates developerReply to 4000 chars', () => {

@@ -359,16 +359,23 @@ export function toAnalysisThreads(
     }
     const filePath = threadMetadata(thread.file, MAX_THREAD_FILE_PATH_CHARS);
     const ruleId = threadMetadata(thread.ruleId, MAX_THREAD_RULE_ID_CHARS);
+    const startLine = validThreadStartLine(thread.line);
     const developerReply = sanitizeDeveloperReply(thread.developerReply, redactor);
     result.push({
       fingerprint,
       filePath: filePath ?? UNKNOWN_THREAD_METADATA,
       ruleId: ruleId ?? UNKNOWN_THREAD_METADATA,
       status: thread.resolved ? 'RESOLVED' : 'UNRESOLVED',
+      ...(startLine !== undefined ? { startLine } : {}),
       ...(developerReply !== undefined ? { developerReply } : {}),
     });
   }
   return result;
+}
+
+/** Accepts only a reliable 1-based thread line; anything else is omitted from the API payload. */
+function validThreadStartLine(line: number | undefined): number | undefined {
+  return typeof line === 'number' && Number.isInteger(line) && line >= 1 ? line : undefined;
 }
 
 /** Strips hidden markers, redacts secrets and bounds the last developer reply. */

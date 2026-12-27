@@ -202,6 +202,46 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
     expect(thread?.resolved).toBe(true);
   });
 
+  it('omits line when a bot root carries multiple finding markers', async () => {
+    const m = makeClient();
+    m.graphql.mockResolvedValueOnce(
+      graphqlPage([
+        {
+          id: 'T-multi',
+          isResolved: false,
+          path: 'src/a.ts',
+          line: 10,
+          originalLine: 10,
+          comments: {
+            nodes: [
+              {
+                databaseId: 11,
+                body: [
+                  '**High** Two findings',
+                  '<!-- rca-finding: fp-one ruleId=SEC-SQLI -->',
+                  '<!-- rca-finding: fp-two ruleId=SEC-XSS -->',
+                ].join('\n'),
+                author: { login: BOT_LOGIN },
+              },
+            ],
+          },
+        },
+      ]),
+    );
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const threads = await adapter.readThreads(PR);
+
+    expect(threads.map((thread) => thread.fingerprint)).toEqual(['fp-one', 'fp-two']);
+    for (const thread of threads) {
+      expect(thread).not.toHaveProperty('line');
+    }
+  });
+
   it('omits line and threadId-dependent keys when the anchor is absent', async () => {
     const m = makeClient();
     m.graphql.mockResolvedValueOnce(
@@ -432,6 +472,33 @@ describe('GitHubProviderAdapter.readThreads (GraphQL)', () => {
     // The warning must not leak the raw comment body.
     const firstWarning = warn.mock.calls.at(0)?.[0];
     expect(String(firstWarning)).not.toContain('SQL injection');
+  });
+
+  it('uses original_line in the REST fallback when line is null', async () => {
+    const m = makeClient();
+    m.graphql.mockRejectedValueOnce(
+      Object.assign(new Error('Resource not accessible'), { status: 403 }),
+    );
+    m.paginate.mockResolvedValueOnce([
+      {
+        id: 810,
+        body: BOT_BODY,
+        user: { login: BOT_LOGIN },
+        path: 'src/a.ts',
+        line: null,
+        original_line: 42,
+        in_reply_to_id: null,
+      },
+    ]);
+    const adapter = new GitHubProviderAdapter({
+      client: m.client,
+      logger: makeLogger().logger,
+      botLogin: BOT_LOGIN,
+    });
+
+    const [thread] = await adapter.readThreads(PR);
+
+    expect(thread?.line).toBe(42);
   });
 
   it('rejects with a retryable ThreadReadError when both GraphQL and REST fail with 503', async () => {
