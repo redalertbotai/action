@@ -124,8 +124,9 @@ concise `### Analysis coverage` section focused on developer-facing information:
 Internal engine and parser telemetry (`queries`, `chunks`, `checklists`, `enabled`/`degraded` flags,
 diagnostics counters, covered/observed ecosystem lists and generic coverage warnings) is not
 published in the PR comment. Paths, symbols, code content, advisory names and secrets are never
-included. The full `analysisCoverage` block and publication metrics are logged to the Actions
-runner output for technical diagnosis, and the job summary keeps the detailed coverage
+included. The full `analysisCoverage` block and publication metrics are written to the Actions
+debug log (`analysis coverage: ...`, `publication metrics: ...`, shown only when step debug logging
+is enabled) for technical diagnosis, and the job summary keeps the detailed coverage
 diagnostics. The PR comment section is omitted when there is nothing actionable to show.
 
 ## Degraded publication (thread read unavailable)
@@ -219,6 +220,30 @@ in the backoffice take effect on the next run without a new release. If the endp
 warning and continues with the configured defaults. If the analysis `POST` still returns
 `413 Payload Too Large`, the action re-queries the limits once, re-applies the cuts to the diff and
 context, and retries the `POST` one single time.
+
+## Rate limits and transient API failures
+
+The calls to `GET /v1/analysis/ingress-limits`, `POST /v1/analyses/pr` and the polling
+`GET /v1/analyses/{uuid}` share a bounded retry policy for transient responses, aligned with the
+Red Alert Bot CLI:
+
+- **`429` with `PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION`** is definitive (workspace monthly or trial
+  quota exhausted). The action fails immediately with `QUOTA_EXCEEDED` and a clear workspace-quota
+  message, without retrying or sleeping.
+- **`429` with `TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION` or a generic `429`** is transient. The action
+  waits `max(Retry-After, retryAfterSeconds)` plus a small jitter (250ms–1s) and retries; when no
+  hint is present it falls back to 1s plus jitter.
+- **`503`** (`PR_ANALYSIS_QUEUE_FULL_EXCEPTION` or `ANALYSIS_INGEST_PAUSED_EXCEPTION` during deploy
+  drain) is transient and respects `Retry-After`; without a hint it waits 2s plus jitter and
+  retries.
+- **Guardrails:** at most 4 attempts per API operation (1 initial + up to 3 retries; polling also
+  uses its transient retry budget and the 305s analysis deadline), at most 120s requested wait per
+  retry and 180s cumulative wait. A server hint above 120s fails fast without sleeping, so CI
+  runners are never left hanging. Each retry logs a safe warning with attempt number, wait in
+  seconds, HTTP status, allowlisted error code and `traceId` when present — never the API key,
+  diff, payload or raw response body.
+- Ingress-limits discovery stays best-effort: transient retries are exhausted or other failures
+  occur, the action warns and continues with configured limits; quota exhaustion remains terminal.
 
 When `include-readme` is `true` (default), the action appends the root `README.md` (matched
 case-insensitively) as the last related-context item if a slot and at least 500 characters of

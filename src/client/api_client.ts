@@ -21,6 +21,17 @@ import {
 } from '../domain/models';
 import { realClock, type Clock } from '../util/clock';
 import { parseAnalysisCoverage } from './analysis_coverage';
+import {
+  MAX_API_ATTEMPTS,
+  QUOTA_EXCEEDED_MESSAGE,
+  isQuotaExceededSignal,
+  isTransientRetryableSignal,
+  logRetry,
+  parseRetrySignal,
+  planRetry,
+  retryFailureMessage,
+  type RetrySignal,
+} from './retry_policy';
 
 /** Minimal transport contract; matches the global `fetch` signature. */
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
@@ -37,7 +48,11 @@ export const POLL_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 10_000];
 /** Client-side deadline for a single analysis, aligned with the backend worker timeout. */
 export const POLLING_DEADLINE_MS = 305_000;
 
-/** Maximum consecutive transient retries during polling. POST is never retried. */
+/**
+ * Maximum consecutive transient retries during polling. Polling is bounded by this retry budget
+ * and the 305s deadline; POST retries only on transient 429/503 responses (bounded by
+ * `MAX_API_ATTEMPTS`).
+ */
 export const MAX_TRANSIENT_RETRIES = 2;
 
 const TERMINAL_STATUSES: ReadonlySet<AnalysisStatus> = new Set<AnalysisStatus>([
@@ -286,34 +301,76 @@ export class ApiClient {
     }
   }
 
-  /** POST without retry: a retried submission could start a duplicate analysis. */
+  /**
+   * POSTs the analysis and retries only transient 429 (non-quota) and 503 responses within the
+   * bounded retry policy. The same request id and body are reused on every attempt.
+   */
   private async submit(request: AnalysisRequest, options: AnalyzeOptions): Promise<AnalysisResponse> {
     const query = options.forceReanalyze === true ? '?forceReanalyze=true' : '';
-    let response: Response;
-    try {
-      response = await this.fetchImpl(`${this.baseUrl}/v1/analyses/pr${query}`, {
-        method: 'POST',
-        headers: this.headers({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(request),
-      });
-    } catch {
-      throw new ActionError(
-        ActionErrorCode.API_TRANSIENT_EXHAUSTED,
-        'Network error while submitting the analysis; it was not retried.',
-      );
-    }
+    const url = `${this.baseUrl}/v1/analyses/pr${query}`;
+    const body = JSON.stringify(request);
+    let totalWaitedMs = 0;
 
-    const text = await response.text();
-    if (!response.ok) {
+    for (let attempt = 1; attempt <= MAX_API_ATTEMPTS; attempt += 1) {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(url, {
+          method: 'POST',
+          headers: this.headers({ 'Content-Type': 'application/json' }),
+          body,
+        });
+      } catch {
+        throw new ActionError(
+          ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+          'Network error while submitting the analysis; it was not retried.',
+        );
+      }
+
+      const text = await response.text();
+      if (response.ok) {
+        return parseAnalysisBody(text);
+      }
+
+      const signal = parseRetrySignal(response.status, text, response.headers, this.clock.now());
+      if (isQuotaExceededSignal(signal)) {
+        throw new ActionError(ActionErrorCode.QUOTA_EXCEEDED, QUOTA_EXCEEDED_MESSAGE);
+      }
+      const decision = planRetry(signal, attempt, totalWaitedMs);
+      if (decision.retry && decision.waitMs !== undefined) {
+        logRetry(
+          this.logger,
+          'analysis submission',
+          signal,
+          attempt + 1,
+          MAX_API_ATTEMPTS,
+          decision.waitMs,
+        );
+        await this.clock.sleep(decision.waitMs);
+        totalWaitedMs += decision.waitMs;
+        continue;
+      }
+      if (isTransientRetryableSignal(signal)) {
+        throw new ActionError(
+          ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+          retryFailureMessage('submitting the analysis', signal, decision, MAX_API_ATTEMPTS),
+        );
+      }
       throw this.httpError(response.status, 'submitting the analysis');
     }
-    return parseAnalysisBody(text);
+
+    // Unreachable: every iteration returns, continues or throws.
+    throw new ActionError(
+      ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+      'Analysis submission failed after the maximum number of attempts.',
+    );
   }
 
   /** Polls with backoff until a terminal status, the deadline, or retry exhaustion. */
   private async poll(analysisUuid: string, startedAt: number): Promise<AnalysisResponse> {
     let attempt = 0;
     let transientRetries = 0;
+    let totalRetryWaitMs = 0;
+    let pendingDelayMs: number | undefined;
 
     for (;;) {
       const elapsed = this.clock.now() - startedAt;
@@ -324,7 +381,8 @@ export class ApiClient {
         );
       }
 
-      const delay = backoffDelay(attempt);
+      const delay = pendingDelayMs ?? backoffDelay(attempt);
+      pendingDelayMs = undefined;
       attempt += 1;
       await this.clock.sleep(Math.min(delay, POLLING_DEADLINE_MS - elapsed));
 
@@ -340,6 +398,39 @@ export class ApiClient {
         this.logger.warn(`transient polling failure, retry ${transientRetries}/${MAX_TRANSIENT_RETRIES}`);
         continue;
       }
+      if (outcome.kind === 'retryable') {
+        transientRetries += 1;
+        const maxAttempts = MAX_TRANSIENT_RETRIES + 1;
+        if (transientRetries > MAX_TRANSIENT_RETRIES) {
+          throw new ActionError(
+            ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+            retryFailureMessage(
+              'polling the analysis',
+              outcome.signal,
+              { retry: false, failReason: 'attempts' },
+              maxAttempts,
+            ),
+          );
+        }
+        const decision = planRetry(outcome.signal, transientRetries, totalRetryWaitMs, maxAttempts);
+        if (!decision.retry || decision.waitMs === undefined) {
+          throw new ActionError(
+            ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+            retryFailureMessage('polling the analysis', outcome.signal, decision, maxAttempts),
+          );
+        }
+        logRetry(
+          this.logger,
+          'analysis polling',
+          outcome.signal,
+          transientRetries + 1,
+          maxAttempts,
+          decision.waitMs,
+        );
+        totalRetryWaitMs += decision.waitMs;
+        pendingDelayMs = decision.waitMs;
+        continue;
+      }
 
       transientRetries = 0;
       if (TERMINAL_STATUSES.has(outcome.response.status)) {
@@ -349,9 +440,11 @@ export class ApiClient {
     }
   }
 
-  private async pollOnce(
-    analysisUuid: string,
-  ): Promise<{ kind: 'ok'; response: AnalysisResponse } | { kind: 'transient' }> {
+  private async pollOnce(analysisUuid: string): Promise<
+    | { kind: 'ok'; response: AnalysisResponse }
+    | { kind: 'transient' }
+    | { kind: 'retryable'; signal: RetrySignal }
+  > {
     let response: Response;
     try {
       response = await this.fetchImpl(
@@ -365,6 +458,17 @@ export class ApiClient {
     const text = await response.text();
     if (response.ok) {
       return { kind: 'ok', response: parseAnalysisBody(text) };
+    }
+    if (response.status === 429) {
+      const signal = parseRetrySignal(429, text, response.headers, this.clock.now());
+      if (isQuotaExceededSignal(signal)) {
+        throw new ActionError(ActionErrorCode.QUOTA_EXCEEDED, QUOTA_EXCEEDED_MESSAGE);
+      }
+      return { kind: 'retryable', signal };
+    }
+    if (response.status === 503) {
+      const signal = parseRetrySignal(503, text, response.headers, this.clock.now());
+      return { kind: 'retryable', signal };
     }
     const classification = classifyResponse(response.status);
     if (classification.retryable) {

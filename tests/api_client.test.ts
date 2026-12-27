@@ -40,10 +40,14 @@ function makeFetch(responses: Array<Response | Error>) {
   return { fetch, calls };
 }
 
-function json(status: number, body: unknown): Response {
+function json(
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
   });
 }
 
@@ -357,7 +361,6 @@ describe('ApiClient.analyze', () => {
     [401, ActionErrorCode.AUTH_FORBIDDEN],
     [403, ActionErrorCode.AUTH_FORBIDDEN],
     [422, ActionErrorCode.LLM_OVERRIDE_REJECTED],
-    [429, ActionErrorCode.QUOTA_EXCEEDED],
   ])('fails fast on HTTP %i without polling', async (status, code) => {
     const { clock } = makeVirtualClock();
     const { fetch, calls } = makeFetch([json(status, { secret: 'should-not-leak' })]);
@@ -454,6 +457,266 @@ describe('ApiClient.analyze', () => {
     const logged = [...info.mock.calls, ...warn.mock.calls].flat().join(' ');
     expect(logged).not.toContain('test-saas-key');
     expect(logged).not.toContain('diff content');
+  });
+});
+
+describe('ApiClient.analyze — rate limit and 503 resilience', () => {
+  const completed = (uuid = 'u') =>
+    json(200, { analysisUuid: uuid, status: 'COMPLETED', findings: [] });
+  const tenantLimit = {
+    code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION',
+    retryAfterSeconds: 4,
+    traceId: 'trace-abc',
+    message: 'raw body secret',
+  };
+
+  it('retries a 429 tenant rate limit using max(Retry-After, retryAfterSeconds) plus jitter', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const warn = vi.fn();
+    const logger: Logger = { info: vi.fn(), warn };
+    const { fetch, calls } = makeFetch([
+      json(429, tenantLimit, { 'Retry-After': '6' }),
+      completed('u-rate'),
+    ]);
+    const client = new ApiClient({
+      baseUrl: 'https://api.redalertbot.ai',
+      apiKey: 'test-saas-key',
+      fetch,
+      clock,
+      logger,
+      requestId: 'req-rate',
+      maxDiffChars: 400_000,
+      maxContextChars: 100_000,
+    });
+
+    const result = await client.analyze(request);
+
+    expect(result.status).toBe('COMPLETED');
+    expect(calls).toHaveLength(2);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(6_250);
+    expect(sleeps[0]).toBeLessThanOrEqual(7_000);
+    expect((calls[1]?.init.headers as Record<string, string>)['X-Request-Id']).toBe('req-rate');
+    const logged = warn.mock.calls.flat().join(' ');
+    expect(logged).toContain('retrying analysis submission');
+    expect(logged).toContain('attempt 2/4');
+    expect(logged).toContain('status=429');
+    expect(logged).toContain('code=TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION');
+    expect(logged).toContain('traceId=trace-abc');
+    expect(logged).not.toContain('test-saas-key');
+    expect(logged).not.toContain('raw body secret');
+  });
+
+  it.each([
+    [
+      'body retryAfterSeconds',
+      { body: { code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION', retryAfterSeconds: 4 }, headers: {} },
+      4_000,
+    ],
+    [
+      'Retry-After header',
+      { body: { code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION' }, headers: { 'Retry-After': '5' } },
+      5_000,
+    ],
+    ['generic 429 fallback', { body: {}, headers: {} }, 1_000],
+  ])('retries a transient 429 from %s and succeeds', async (_label, fixture, baseMs) => {
+    const { clock, sleeps } = makeVirtualClock();
+    const { fetch, calls } = makeFetch([
+      json(429, fixture.body, fixture.headers),
+      completed('u-retry'),
+    ]);
+
+    const result = await makeClient(fetch, clock).analyze(request);
+
+    expect(result.status).toBe('COMPLETED');
+    expect(calls).toHaveLength(2);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(baseMs + 250);
+    expect(sleeps[0]).toBeLessThanOrEqual(baseMs + 1_000);
+  });
+
+  it('fails immediately without retry when 429 reports PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const warn = vi.fn();
+    const { fetch, calls } = makeFetch([
+      json(
+        429,
+        {
+          code: 'PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION',
+          retryAfterSeconds: 1,
+          message: 'raw quota body secret',
+        },
+        { 'Retry-After': '1' },
+      ),
+    ]);
+    const client = new ApiClient({
+      baseUrl: 'https://api.redalertbot.ai',
+      apiKey: 'test-saas-key',
+      fetch,
+      clock,
+      logger: { info: vi.fn(), warn },
+      maxDiffChars: 400_000,
+      maxContextChars: 100_000,
+    });
+
+    const error = await client.analyze(request).then(
+      () => {
+        throw new Error('expected rejection');
+      },
+      (e: unknown) => e,
+    );
+
+    expect(error).toBeInstanceOf(ActionError);
+    expect((error as ActionError).code).toBe(ActionErrorCode.QUOTA_EXCEEDED);
+    expect((error as ActionError).message.toLowerCase()).toContain('workspace analysis quota');
+    expect((error as ActionError).message).not.toContain('raw quota body secret');
+    expect(calls).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['PR_ANALYSIS_QUEUE_FULL_EXCEPTION', { 'Retry-After': '3' }, 3_000],
+    ['ANALYSIS_INGEST_PAUSED_EXCEPTION', {}, 2_000],
+  ])('retries a 503 %s and succeeds', async (code, headers, baseMs) => {
+    const { clock, sleeps } = makeVirtualClock();
+    const { fetch, calls } = makeFetch([json(503, { code }, headers), completed('u-503')]);
+
+    const result = await makeClient(fetch, clock).analyze(request);
+
+    expect(result.status).toBe('COMPLETED');
+    expect(calls).toHaveLength(2);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(baseMs + 250);
+    expect(sleeps[0]).toBeLessThanOrEqual(baseMs + 1_000);
+  });
+
+  it.each([
+    [
+      429,
+      { code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION', retryAfterSeconds: 121 },
+      {},
+    ],
+    [503, { code: 'PR_ANALYSIS_QUEUE_FULL_EXCEPTION' }, { 'Retry-After': '121' }],
+  ])(
+    'fails fast without sleeping when HTTP %i asks for a wait above the 120s ceiling',
+    async (status, body, headers) => {
+      const { clock, sleeps } = makeVirtualClock();
+      const { fetch, calls } = makeFetch([json(status, body, headers)]);
+
+      const error = await makeClient(fetch, clock).analyze(request).then(
+        () => {
+          throw new Error('expected rejection');
+        },
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(ActionError);
+      expect((error as ActionError).code).toBe(ActionErrorCode.API_TRANSIENT_EXHAUSTED);
+      expect((error as ActionError).message).toContain('121s');
+      expect(calls).toHaveLength(1);
+      expect(sleeps).toEqual([]);
+    },
+  );
+
+  it('bounds POST rate-limit retries to four attempts', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const body = { code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION', retryAfterSeconds: 1 };
+    const { fetch, calls } = makeFetch([
+      json(429, body),
+      json(429, body),
+      json(429, body),
+      json(429, body),
+    ]);
+
+    await expectActionError(
+      makeClient(fetch, clock).analyze(request),
+      ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+    );
+    expect(calls).toHaveLength(4);
+    expect(sleeps).toHaveLength(3);
+  });
+
+  it('aborts when the cumulative retry wait would exceed 180s', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const body = { code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION', retryAfterSeconds: 100 };
+    const { fetch, calls } = makeFetch([json(429, body), json(429, body)]);
+
+    await expectActionError(
+      makeClient(fetch, clock).analyze(request),
+      ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+    );
+    expect(calls).toHaveLength(2);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(100_250);
+    expect(sleeps[0]).toBeLessThanOrEqual(101_000);
+  });
+
+  it('retries polling 429 rate limits with Retry-After and succeeds', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const { fetch, calls } = makeFetch([
+      json(202, { analysisUuid: 'u-poll', status: 'QUEUED' }),
+      json(
+        429,
+        { code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION', retryAfterSeconds: 3 },
+        { 'Retry-After': '4' },
+      ),
+      json(200, { analysisUuid: 'u-poll', status: 'COMPLETED', findings: [] }),
+    ]);
+
+    const result = await makeClient(fetch, clock).analyze(request);
+
+    expect(result.status).toBe('COMPLETED');
+    expect(calls).toHaveLength(3);
+    expect(sleeps[0]).toBe(2_000);
+    expect(sleeps[1]).toBeGreaterThanOrEqual(4_250);
+    expect(sleeps[1]).toBeLessThanOrEqual(5_000);
+  });
+
+  it('fails immediately on a polling 429 quota response without retrying', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const { fetch, calls } = makeFetch([
+      json(202, { analysisUuid: 'u-quota', status: 'QUEUED' }),
+      json(429, { code: 'PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION' }),
+    ]);
+
+    await expectActionError(
+      makeClient(fetch, clock).analyze(request),
+      ActionErrorCode.QUOTA_EXCEEDED,
+    );
+    expect(calls).toHaveLength(2);
+    expect(sleeps).toEqual([2_000]);
+  });
+
+  it('retries polling 503 with Retry-After and succeeds', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const { fetch, calls } = makeFetch([
+      json(202, { analysisUuid: 'u-503', status: 'QUEUED' }),
+      json(503, { code: 'PR_ANALYSIS_QUEUE_FULL_EXCEPTION' }, { 'Retry-After': '4' }),
+      json(200, { analysisUuid: 'u-503', status: 'COMPLETED', findings: [] }),
+    ]);
+
+    const result = await makeClient(fetch, clock).analyze(request);
+
+    expect(result.status).toBe('COMPLETED');
+    expect(calls).toHaveLength(3);
+    expect(sleeps[1]).toBeGreaterThanOrEqual(4_250);
+    expect(sleeps[1]).toBeLessThanOrEqual(5_000);
+  });
+
+  it('fails fast when polling receives a 503 Retry-After above the ceiling', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const { fetch, calls } = makeFetch([
+      json(202, { analysisUuid: 'u-long', status: 'QUEUED' }),
+      json(503, { code: 'ANALYSIS_INGEST_PAUSED_EXCEPTION' }, { 'Retry-After': '121' }),
+    ]);
+
+    await expectActionError(
+      makeClient(fetch, clock).analyze(request),
+      ActionErrorCode.API_TRANSIENT_EXHAUSTED,
+    );
+    expect(calls).toHaveLength(2);
+    expect(sleeps).toEqual([2_000]);
   });
 });
 

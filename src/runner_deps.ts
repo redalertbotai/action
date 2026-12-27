@@ -37,6 +37,9 @@ export function createRunnerDeps(env: ActionEnv = process.env): Promise<ActionDe
     warning: (message) => {
       core.warning(message);
     },
+    debug: (message) => {
+      core.debug(message);
+    },
     writeSummary: async (markdown) => {
       const summaryPath =
         env.GITHUB_STEP_SUMMARY !== undefined && env.GITHUB_STEP_SUMMARY.length > 0

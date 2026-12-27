@@ -290,7 +290,7 @@ describe('parseAnalysisCoverage — list tokens', () => {
     expect(result?.knowledge?.surfaceCategories).toEqual([token]);
   });
 
-  it.each([[null], ['backend'], [{}], [42]])(
+  it.each([['backend'], [{}], [42]])(
     'treats a non-array list %p as empty with a section warning',
     (list) => {
       const logger = makeLogger();
@@ -303,6 +303,16 @@ describe('parseAnalysisCoverage — list tokens', () => {
       expect(logger.warn).toHaveBeenCalledWith(SECTION_WARNING('knowledge'));
     },
   );
+
+  it('treats null lists as empty without warning', () => {
+    const logger = makeLogger();
+    const result = parseAnalysisCoverage(
+      { knowledge: { ...validKnowledge(), surfaceCategories: null } },
+      logger,
+    );
+    expect(result?.knowledge?.surfaceCategories).toEqual([]);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
 
   it('warns and uses an empty list when a required list field is missing', () => {
     const logger = makeLogger();
@@ -343,7 +353,7 @@ describe('parseAnalysisCoverage — advisoryDbIngestedAt', () => {
     expect(result?.sca?.advisoryDbIngestedAt).toBe('2026-12-24T00:00:00Z');
   });
 
-  it.each([[''], ['with space'], ['<b>'], ['a'.repeat(65)], [42], [null]])(
+  it.each([[''], ['with space'], ['<b>'], ['a'.repeat(65)], [42]])(
     'omits an invalid advisory timestamp %p with a section warning',
     (value) => {
       const logger = makeLogger();
@@ -357,6 +367,40 @@ describe('parseAnalysisCoverage — advisoryDbIngestedAt', () => {
       expect(logger.warn).toHaveBeenCalledWith(SECTION_WARNING('sca'));
     },
   );
+
+  it('omits a null advisory timestamp without warning', () => {
+    const logger = makeLogger();
+    const result = parseAnalysisCoverage(
+      { sca: { ...validSca(), advisoryDbIngestedAt: null } },
+      logger,
+    );
+    expect(result?.sca).toBeDefined();
+    expect(result?.sca).not.toHaveProperty('advisoryDbIngestedAt');
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('accepts the API payload with null advisoryDbIngestedAt and skipped SCA without warnings', () => {
+    const logger = makeLogger();
+    const result = parseAnalysisCoverage(
+      {
+        knowledge: validKnowledge(),
+        sca: {
+          ...validSca(),
+          status: 'skipped',
+          manifests: 0,
+          dependenciesExtracted: 0,
+          dependenciesQueried: 0,
+          coveredEcosystems: ['maven'],
+          observedEcosystems: [],
+          uncoveredEcosystems: [],
+          advisoryDbIngestedAt: null,
+        },
+      },
+      logger,
+    );
+    expect(result?.sca).toMatchObject({ status: 'skipped', manifests: 0 });
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
 
   it('omits the field when absent without warning', () => {
     const logger = makeLogger();
@@ -394,6 +438,17 @@ describe('parseAnalysisCoverage — checklists', () => {
     expect(result?.knowledge).not.toHaveProperty('checklists');
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(SECTION_WARNING('knowledge'));
+  });
+
+  it('treats null checklists as absent without warning', () => {
+    const logger = makeLogger();
+    const result = parseAnalysisCoverage(
+      { knowledge: { ...validKnowledge(), checklists: null } },
+      logger,
+    );
+    expect(result?.knowledge).toBeDefined();
+    expect(result?.knowledge).not.toHaveProperty('checklists');
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it('omits checklists when stackIds is not a list', () => {

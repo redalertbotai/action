@@ -54,6 +54,9 @@ function isScaStatus(value: unknown): value is ScaCoverageStatus {
 
 /** Parses a token list: drops invalid items, dedupes (first wins) and caps at the display limit. */
 function parseTokenList(value: unknown, onMalformed?: () => void): readonly string[] {
+  if (value === null) {
+    return [];
+  }
   if (!Array.isArray(value)) {
     onMalformed?.();
     return [];
@@ -108,8 +111,9 @@ function parseKnowledge(
   }
   const surfaceCategories = parseTokenList(value['surfaceCategories'], onMalformed);
   let checklists: CoverageChecklists | undefined;
-  if ('checklists' in value && value['checklists'] !== undefined) {
-    checklists = parseChecklists(value['checklists']);
+  const checklistsRaw = value['checklists'];
+  if (checklistsRaw !== undefined && checklistsRaw !== null) {
+    checklists = parseChecklists(checklistsRaw);
     if (checklists === undefined) {
       onMalformed();
     }
@@ -139,7 +143,7 @@ function parseSca(value: unknown, onMalformed: () => void): ScaCoverage | undefi
   }
   const advisoryDbIngestedAtRaw = value['advisoryDbIngestedAt'];
   let advisoryDbIngestedAt: string | undefined;
-  if (advisoryDbIngestedAtRaw !== undefined) {
+  if (advisoryDbIngestedAtRaw !== undefined && advisoryDbIngestedAtRaw !== null) {
     if (isSafeToken(advisoryDbIngestedAtRaw)) {
       advisoryDbIngestedAt = advisoryDbIngestedAtRaw;
     } else {

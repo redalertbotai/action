@@ -11,6 +11,25 @@ import {
   type IngressLimits,
 } from '../src/domain/ingress_limits';
 import type { FetchLike } from '../src/client/api_client';
+import type { Clock } from '../src/util/clock';
+
+function makeVirtualClock(): {
+  clock: Clock;
+  sleeps: number[];
+  elapsed: () => number;
+} {
+  let time = 0;
+  const sleeps: number[] = [];
+  const clock: Clock = {
+    now: () => time,
+    sleep: (ms: number) => {
+      sleeps.push(ms);
+      time += ms;
+      return Promise.resolve();
+    },
+  };
+  return { clock, sleeps, elapsed: () => time };
+}
 
 const SERVER_LIMITS: IngressLimits = {
   maxDiffChars: 200_000,
@@ -25,10 +44,14 @@ const CONFIGURED: ConfiguredIngressLimits = {
   maxContextItems: 100,
 };
 
-function json(status: number, body: unknown): Response {
+function json(
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
   });
 }
 
@@ -145,13 +168,134 @@ describe('fetchIngressLimits', () => {
     expect(result).toEqual({ kind: 'unavailable', reason: 'HTTP 404' });
   });
 
-  it('returns unavailable on a 5xx response', async () => {
+  it('returns unavailable on a 5xx response after bounded retries', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    let calls = 0;
     const result = await fetchIngressLimits({
       baseUrl: 'https://api.example.com',
       apiKey: 'key',
-      fetch: () => Promise.resolve(new Response('boom', { status: 503 })),
+      clock,
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(new Response('boom', { status: 503 }));
+      },
     });
     expect(result).toEqual({ kind: 'unavailable', reason: 'HTTP 503' });
+    expect(calls).toBe(4);
+    expect(sleeps).toHaveLength(3);
+  });
+
+  it('retries a transient 429 using max(Retry-After, retryAfterSeconds) and returns the limits', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    const warn = vi.fn();
+    let calls = 0;
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'saas-key-SECRET',
+      clock,
+      logger: { info: vi.fn(), warn },
+      fetch: () => {
+        calls += 1;
+        if (calls === 1) {
+          return Promise.resolve(
+            json(
+              429,
+              {
+                code: 'TENANT_RATE_LIMIT_EXCEEDED_EXCEPTION',
+                retryAfterSeconds: 2,
+                traceId: 'trace-ing',
+                message: 'raw body secret',
+              },
+              { 'Retry-After': '3' },
+            ),
+          );
+        }
+        return Promise.resolve(json(200, SERVER_LIMITS));
+      },
+    });
+
+    expect(result).toEqual({ kind: 'ok', limits: SERVER_LIMITS });
+    expect(calls).toBe(2);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(3_250);
+    expect(sleeps[0]).toBeLessThanOrEqual(4_000);
+    const logged = warn.mock.calls.flat().join(' ');
+    expect(logged).toContain('retrying ingress limits discovery');
+    expect(logged).toContain('attempt 2/4');
+    expect(logged).toContain('traceId=trace-ing');
+    expect(logged).not.toContain('saas-key-SECRET');
+    expect(logged).not.toContain('raw body secret');
+  });
+
+  it('reports quota_exceeded on a 429 quota response without retrying', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    let calls = 0;
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      clock,
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(json(429, { code: 'PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION' }));
+      },
+    });
+
+    expect(result).toEqual({ kind: 'quota_exceeded' });
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('retries a 503 with Retry-After and returns the limits', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    let calls = 0;
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      clock,
+      fetch: () => {
+        calls += 1;
+        if (calls === 1) {
+          return Promise.resolve(
+            json(
+              503,
+              { code: 'PR_ANALYSIS_QUEUE_FULL_EXCEPTION' },
+              { 'Retry-After': '4' },
+            ),
+          );
+        }
+        return Promise.resolve(json(200, SERVER_LIMITS));
+      },
+    });
+
+    expect(result).toEqual({ kind: 'ok', limits: SERVER_LIMITS });
+    expect(calls).toBe(2);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(4_250);
+    expect(sleeps[0]).toBeLessThanOrEqual(5_000);
+  });
+
+  it('fails fast without sleeping when Retry-After exceeds the 120s ceiling', async () => {
+    const { clock, sleeps } = makeVirtualClock();
+    let calls = 0;
+    const result = await fetchIngressLimits({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'key',
+      clock,
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(
+          json(
+            503,
+            { code: 'ANALYSIS_INGEST_PAUSED_EXCEPTION' },
+            { 'Retry-After': '121' },
+          ),
+        );
+      },
+    });
+
+    expect(result).toEqual({ kind: 'unavailable', reason: 'HTTP 503' });
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
   });
 
   it('returns unavailable on a redirect instead of following it', async () => {
