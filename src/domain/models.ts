@@ -263,8 +263,11 @@ export interface ActionConfig {
   readonly llmOverride?: LlmOverride;
 }
 
-/** Relation between a context snippet and the changed code: a definition, a caller, or the root README. */
-export type ContextRelation = 'definition' | 'caller' | 'readme';
+/**
+ * How a context snippet relates to the changed code: a depended-on definition, a caller of the diff,
+ * the root README, or a root manifest. Internal only; never serialized to the API.
+ */
+export type ContextRelation = 'definition' | 'caller' | 'readme' | 'manifest';
 
 /**
  * A connected code snippet produced by the call-graph slicer.

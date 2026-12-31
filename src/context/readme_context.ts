@@ -4,8 +4,10 @@
  * comments and top badge lines, then bounded to a safe size.
  */
 import { isSensitivePath } from '../domain/diff_filter';
+import { effectiveContextBudgetChars } from '../domain/ingress_limits';
 import type { RelatedContextItem } from '../domain/models';
 import type { Redactor } from '../reporting/redact';
+import { truncateOnLineBoundary } from './text_truncate';
 import type { WorkspaceReader } from './workspace_reader';
 
 /** Maximum characters contributed by the README snippet. */
@@ -73,18 +75,7 @@ export function sanitizeReadme(raw: string): string {
  * a clean line boundary. Returns an empty string when no characters are allowed.
  */
 export function truncateReadme(text: string, maxChars: number): string {
-  if (maxChars <= 0) {
-    return '';
-  }
-  if (text.length <= maxChars) {
-    return text;
-  }
-  const sliced = text.slice(0, maxChars);
-  const lastNewline = sliced.lastIndexOf('\n');
-  if (lastNewline >= Math.floor(maxChars / 2)) {
-    return sliced.slice(0, lastNewline).trimEnd();
-  }
-  return sliced.trimEnd();
+  return truncateOnLineBoundary(text, maxChars);
 }
 
 /** Inputs for README collection. */
@@ -158,13 +149,11 @@ export async function collectReadmeContext(
     return null;
   }
 
-  const contextBudget =
-    options.maxTotalChars === undefined
-      ? options.maxContextChars
-      : Math.min(
-          options.maxContextChars,
-          Math.max(0, options.maxTotalChars - options.filteredDiffChars),
-        );
+  const contextBudget = effectiveContextBudgetChars(
+    options.maxContextChars,
+    options.maxTotalChars,
+    options.filteredDiffChars,
+  );
   const remaining = contextBudget - options.existingChars;
   if (remaining < README_MIN_REMAINING_CHARS) {
     return null;

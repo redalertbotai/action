@@ -4,6 +4,7 @@
  * no `picomatch`: the exclusion matcher and redactor are injected by the caller.
  */
 import { isSensitivePath } from '../domain/diff_filter';
+import { effectiveContextBudgetChars } from '../domain/ingress_limits';
 import { pathPriorityRank } from '../domain/path_priority';
 import type { ContextRelation, DiffFile, RelatedContextItem } from '../domain/models';
 import type { Redactor } from '../reporting/redact';
@@ -17,8 +18,16 @@ const CALLER_RADIUS_LINES = 10;
 /** Maximum number of caller snippets kept per symbol. */
 const MAX_CALLERS_PER_SYMBOL = 2;
 
-/** Sort rank of each relation: definitions are packed before callers. */
-const RELATION_ORDER: Readonly<Record<ContextRelation, number>> = { definition: 0, caller: 1, readme: 2 };
+/**
+ * Sort rank of each relation: definitions are packed before callers. The code slicer only emits
+ * `definition`/`caller`; `readme` and `manifest` are listed so the map stays exhaustive.
+ */
+const RELATION_ORDER: Readonly<Record<ContextRelation, number>> = {
+  definition: 0,
+  caller: 1,
+  readme: 2,
+  manifest: 3,
+};
 
 /** Options for one slicing run. */
 export interface SliceOptions {
@@ -113,10 +122,11 @@ export async function sliceRelatedContext(options: SliceOptions): Promise<SliceR
 
 /** Budget left for the context: `maxContextChars`, further capped by `maxTotalChars - filteredDiffChars`. */
 function computeEffectiveBudget(options: SliceOptions): number {
-  if (options.maxTotalChars === undefined) {
-    return options.maxContextChars;
-  }
-  return Math.min(options.maxContextChars, Math.max(0, options.maxTotalChars - options.filteredDiffChars));
+  return effectiveContextBudgetChars(
+    options.maxContextChars,
+    options.maxTotalChars,
+    options.filteredDiffChars,
+  );
 }
 
 /**

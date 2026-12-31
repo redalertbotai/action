@@ -185,7 +185,7 @@ generic terminal-status error. These changes add no new inputs, outputs or envir
 | `max-context-chars` | no | `100000` | Max characters of related code context sent to the API (`0` to `100000`). |
 | `max-context-items` | no | `100` | Max related-context snippets sent to the API (`0` to `100`). |
 | `max-total-chars` | no | `''` | Optional combined cap for filtered diff plus related context. Defaults to `max-diff-chars` + `max-context-chars`. |
-| `include-readme` | no | `true` | Append the root `README.md` as the last related-context snippet when item and character budgets allow (`true` or `false`). |
+| `include-readme` | no | `true` | Append the root `README.md` as the last related-context snippet when item and character budgets allow (`true` or `false`). Root manifests are collected separately and are not affected by this input. |
 | `exclude-paths` | no | `''` | Comma-separated glob patterns excluded from analysis. |
 | `llm-base-url` | no | `''` | Optional BYOK base URL (all-or-none with the two below). |
 | `llm-api-key` | no | `''` | Optional BYOK API key. Never logged. |
@@ -247,6 +247,52 @@ Red Alert Bot CLI:
   diff, payload or raw response body.
 - Ingress-limits discovery stays best-effort: transient retries are exhausted or other failures
   occur, the action warns and continues with configured limits; quota exhaustion remains terminal.
+
+## Root manifests in related context
+
+Whenever related context is enabled (`max-context-chars > 0`, `max-context-items > 0` and the
+effective budget is greater than zero), the action automatically adds a small, deterministic slice of
+root package manifests to `relatedContext[]`. This happens regardless of `include-readme`, of whether
+a manifest is part of the diff, or of whether the diff yields any related symbols. There is no
+`include-manifests` input: setting `max-context-chars=0` or `max-context-items=0` disables all
+related context, and `exclude-paths` / `.redalertignore` can exclude a specific manifest.
+
+- **Candidates** (repository root only): `pyproject.toml`, `requirements*.txt` (for example
+  `requirements.txt`, `requirements-dev.txt`), `Pipfile`, `setup.py`, `package.json`, `pom.xml`,
+  `build.gradle`, `build.gradle.kts`, `composer.json` and `go.mod`.
+- **Exclusions:** lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`,
+  `Pipfile.lock`, `Cargo.lock`, `go.sum`, `composer.lock`, `Gemfile.lock` and equivalents are never
+  collected), the sensitive-file blocklist, and any path excluded by `exclude-paths` or
+  `.redalertignore`. Manifests that exist only in subdirectories are not collected in this phase, so
+  monorepos whose root has no manifest may not expose a stack signal. `requirements*.txt` is matched
+  only at the root.
+- **Order and README:** related code comes first, then manifests sorted by path, then the root
+  `README.md` when `include-readme` is `true`. `include-readme` still controls only the README; the
+  README is never treated as a manifest.
+- **Limits:** each item is capped at **15,000** characters. Manifests are packed into a small reserve
+  computed from the effective budget (after `GET /v1/analysis/ingress-limits`, `max-total-chars` and
+  `max-diff-chars` clamps): up to `min(floor(20% of the effective character budget), 20,000)`
+  characters, measured with `JSON.stringify(relatedContext).length`, and up to
+  `min(candidates, max(1, floor(20% of the effective item limit)))` items. For example, `100k`
+  characters / `100` items reserves at most `20k` characters / `10` items, and `60k` / `30` reserves
+  at most `12k` / `6`. The reserve is a ceiling, not a fixed allocation: typical manifests are small
+  and only the bytes actually used are reserved, so the remaining budget stays available for code and
+  the README.
+- **Security:** manifest content passes through the action's redactor (known secrets become `***`),
+  and userinfo in HTTP(S) URLs is masked as `https://***@host` before redaction and truncation (SSH
+  remotes such as `git@host:org/repo` and scoped registry paths such as `https://host/@scope/pkg` are
+  left untouched). Manifest content, paths and snippets are never logged; only aggregate counters
+  (for example `manifest context: N snippets, X chars`) are emitted. Unknown credentials outside HTTP(S)
+  URL userinfo are out of scope for this masking.
+
+The action only collects and transports manifests: stack evaluation of `relatedContext[]` happens in
+the Red Alert Bot analysis engine, not in the action. Rollout order matters: the analysis engine that
+evaluates manifest content must be deployed before this Action release, so that manifests actually
+inform stack detection. The payload stays backward compatible (the same `relatedContext[]` shape,
+with no new fields, inputs or outputs), so older engines simply ignore the extra items and no API
+change is required.
+
+## Root README in related context
 
 When `include-readme` is `true` (default), the action appends the root `README.md` (matched
 case-insensitively) as the last related-context item if a slot and at least 500 characters of

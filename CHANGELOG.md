@@ -41,6 +41,17 @@ All notable changes to this project are documented in this file. The format foll
 - Optional `language` input (`auto` or BCP-47, max 16 chars, aligned with the API), plus PR/MR title and description
   propagation in the analysis payload (`pr_title` and `pr_description`, redacted and capped at
   4000 characters).
+- Automatic root-manifest collection in `relatedContext[]` (no new input): when related context is
+  enabled, root manifests (`pyproject.toml`, `requirements*.txt`, `Pipfile`, `setup.py`,
+  `package.json`, `pom.xml`, `build.gradle`, `build.gradle.kts`, `composer.json`, `go.mod`) are sent
+  so the engine can detect stacks, ordered after related code and before the root `README.md`.
+  Lockfiles, sensitive files and `exclude-paths`/`.redalertignore` matches are excluded, and only the
+  repository root is scanned. Manifests use a small reserve (at most `min(20% of the effective
+  character budget, 20,000)` characters and `min(candidates, max(1, floor(20% of the effective item
+  limit)))` items, 15,000 characters per item) so code keeps at least 80% of the budget. Manifest
+  content is redacted and HTTP(S) URL userinfo is masked as `https://***@host` before truncation;
+  only aggregate counters are logged. The analysis engine that evaluates manifest content must be
+  deployed before this release, and the payload stays backward compatible (no API or input changes).
 
 ### Fixed
 
