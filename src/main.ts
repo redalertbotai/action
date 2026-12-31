@@ -2,6 +2,7 @@ import { ApiClient } from './client/api_client.js';
 import type { AnalysisResult, FetchLike, Logger } from './client/api_client.js';
 import { fetchIngressLimits } from './client/ingress_limits.js';
 import { QUOTA_EXCEEDED_MESSAGE } from './client/retry_policy.js';
+import { collectManifestContext } from './context/manifest_context.js';
 import { collectReadmeContext } from './context/readme_context.js';
 import { createGlobMatcher } from './diff_glob.js';
 import { sliceRelatedContext, type SliceResult } from './context/context_slicer.js';
@@ -9,6 +10,7 @@ import type { WorkspaceReader } from './context/workspace_reader.js';
 import { collectAndFilter } from './domain/diff_filter.js';
 import { ActionError, ActionErrorCode } from './domain/errors.js';
 import {
+  effectiveContextBudgetChars,
   resolveIngressLimits,
   type EffectiveIngressLimits,
   type IngressLimits,
@@ -20,10 +22,14 @@ import type {
 } from './adapters/git_provider.js';
 import type { AnalysisCoverage } from './domain/analysis_coverage.js';
 import {
+  serializedRelatedContextChars,
+  toAnalysisRelatedContext,
+  type RelatedContextMappingLimits,
+} from './domain/related_context.js';
+import {
   rank,
   type ActionConfig,
   type AnalysisExistingThread,
-  type AnalysisRelatedContextItem,
   type AnalysisRequest,
   type DiffFile,
   type ExistingThread,
@@ -110,9 +116,6 @@ const OUTPUT_ANALYSIS_UUID = 'analysis-uuid';
 const OUTPUT_FINDINGS_COUNT = 'findings-count';
 const OUTPUT_HIGHEST_SEVERITY = 'highest-severity';
 const OUTPUT_REVIEW_DECISION = 'review-decision';
-const MAX_RELATED_CONTEXT_ITEMS = 100;
-const MAX_RELATED_CONTEXT_TOTAL_CHARS = 100_000;
-const MAX_RELATED_CONTEXT_ITEM_CHARS = 15_000;
 const MAX_EXISTING_THREADS = 200;
 const MAX_THREAD_FILE_PATH_CHARS = 512;
 const MAX_THREAD_RULE_ID_CHARS = 64;
@@ -272,11 +275,8 @@ function readRawInputs(deps: ActionDeps): RawInputs {
 }
 
 /** Limits applied when mapping internal snippets to the API wire shape. */
-export interface RelatedContextMappingLimits {
-  readonly maxItems: number;
-  readonly maxTotalChars: number;
-  readonly maxItemChars?: number;
-}
+export type { RelatedContextMappingLimits };
+export { toAnalysisRelatedContext } from './domain/related_context.js';
 
 function buildRequest(
   config: ActionConfig,
@@ -307,40 +307,6 @@ function buildRequest(
     ...(prDescription !== undefined ? { pr_description: prDescription } : {}),
     ...(config.llmOverride !== undefined ? { llmOverride: config.llmOverride } : {}),
   };
-}
-
-/** Maps internal context snippets to the API's `relatedContext[]` contract and limits. */
-export function toAnalysisRelatedContext(
-  relatedContext: readonly RelatedContextItem[],
-  limits: Partial<RelatedContextMappingLimits> = {},
-): AnalysisRelatedContextItem[] {
-  const maxItems = limits.maxItems ?? MAX_RELATED_CONTEXT_ITEMS;
-  const maxTotalChars = limits.maxTotalChars ?? MAX_RELATED_CONTEXT_TOTAL_CHARS;
-  const maxItemChars = limits.maxItemChars ?? MAX_RELATED_CONTEXT_ITEM_CHARS;
-  const result: AnalysisRelatedContextItem[] = [];
-  let totalChars = 0;
-  for (const item of relatedContext) {
-    if (result.length >= maxItems) {
-      break;
-    }
-    const filePath = item.file.trim().slice(0, 500);
-    const symbol = item.symbol.trim().slice(0, 256);
-    const content = item.snippet.slice(0, maxItemChars);
-    if (filePath.length === 0 || content.trim().length === 0) {
-      continue;
-    }
-    if (totalChars + content.length > maxTotalChars) {
-      break;
-    }
-    result.push({
-      filePath,
-      ...(symbol.length > 0 ? { symbol } : {}),
-      ...(item.startLine > 0 ? { startLine: item.startLine } : {}),
-      content,
-    });
-    totalChars += content.length;
-  }
-  return result;
 }
 
 /** Maps internal threads to the API's `existingThreads[]` contract and limits. */
@@ -886,8 +852,11 @@ function createAnalysisClient(
 }
 
 /**
- * Slices related code context and then appends the root README (last) when enabled and budget
- * allows. Any slicing failure still degrades to an empty code slice without failing the run.
+ * Builds `relatedContext[]` for the current diff in deterministic order: code snippets, then root
+ * manifests, then the root README (last). Manifests are collected first into a small reserve so
+ * heavy code cannot crowd them out; the slicer then receives the remaining budget and the README is
+ * appended only when the final wire payload fits. Any collection failure degrades to the current
+ * behavior with a sanitized warning and never fails the run.
  */
 async function prepareRelatedContext(
   deps: ActionDeps,
@@ -902,41 +871,92 @@ async function prepareRelatedContext(
     readonly excludedFiles: readonly string[];
   },
 ): Promise<SliceResult> {
-  const slice = await sliceContext(
-    deps,
-    redactor,
-    excludeMatcher,
-    limits,
-    res.files,
-    res.filteredDiff.length,
+  const filteredDiffChars = res.filteredDiff.length;
+  const effectiveChars = effectiveContextBudgetChars(
+    limits.maxContextChars,
+    limits.maxTotalChars,
+    filteredDiffChars,
   );
+  const effectiveItems = limits.maxContextItems;
+
+  const manifests = await collectManifests(deps, redactor, excludeMatcher, effectiveChars, effectiveItems);
+  const codeLimits: EffectiveIngressLimits = {
+    ...limits,
+    maxContextChars: Math.max(0, effectiveChars - manifests.chars),
+    maxContextItems: Math.max(0, effectiveItems - manifests.items.length),
+  };
+  const slice = await sliceContext(deps, redactor, excludeMatcher, codeLimits, res.files, filteredDiffChars);
+  const merged: RelatedContextItem[] = [...slice.items, ...manifests.items];
+
+  const finish = (items: readonly RelatedContextItem[]): SliceResult => ({
+    ...slice,
+    items,
+    chars: items.length > 0 ? JSON.stringify(items).length : 0,
+  });
+
   if (!config.includeReadme) {
-    return slice;
+    return finish(merged);
   }
+  const existingWireChars = serializedRelatedContextChars(merged);
   const readme = await collectReadmeContext({
     includeReadme: config.includeReadme,
     workspace: deps.workspaceReader,
     excludeMatcher,
     redactor,
-    maxContextItems: limits.maxContextItems,
+    maxContextItems: effectiveItems,
     maxContextChars: limits.maxContextChars,
     ...(limits.maxTotalChars !== undefined ? { maxTotalChars: limits.maxTotalChars } : {}),
-    filteredDiffChars: res.filteredDiff.length,
-    existingItems: slice.items,
-    existingChars: slice.chars,
+    filteredDiffChars,
+    existingItems: merged,
+    existingChars: existingWireChars,
     changedPaths: [
       ...res.files.map((file) => file.path),
       ...res.truncatedFiles,
       ...res.excludedFiles,
     ],
   });
-  if (readme === null) {
-    return slice;
+  if (
+    readme === null ||
+    serializedRelatedContextChars([...merged, readme]) > effectiveChars
+  ) {
+    return finish(merged);
   }
-  const items = [...slice.items, readme];
-  const chars = JSON.stringify(items).length;
   deps.info(redactor.redact(`README context included (${readme.snippet.length} chars)`));
-  return { ...slice, items, chars };
+  return finish([...merged, readme]);
+}
+
+/**
+ * Collects root manifests with a redacting logger. An unexpected collector failure is caught and
+ * degraded to an empty result with a fixed, path-free warning; the run never fails on context.
+ */
+async function collectManifests(
+  deps: ActionDeps,
+  redactor: Redactor,
+  excludeMatcher: (path: string) => boolean,
+  maxContextChars: number,
+  maxContextItems: number,
+): Promise<Awaited<ReturnType<typeof collectManifestContext>>> {
+  const empty = { items: [], chars: 0, candidates: 0 };
+  try {
+    return await collectManifestContext({
+      workspace: deps.workspaceReader,
+      excludeMatcher,
+      redactor,
+      maxContextChars,
+      maxContextItems,
+      logger: {
+        info: (message) => deps.info(redactor.redact(message)),
+        warn: (message) => deps.warning(redactor.redact(message)),
+      },
+    });
+  } catch {
+    deps.warning(
+      redactor.redact(
+        `[${ActionErrorCode.CONTEXT_BUDGET}] manifest context skipped: workspace scan failed`,
+      ),
+    );
+    return empty;
+  }
 }
 
 /**

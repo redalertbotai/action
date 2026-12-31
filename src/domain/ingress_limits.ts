@@ -77,3 +77,18 @@ export function resolveIngressLimits(
     ...(maxTotalChars !== undefined ? { maxTotalChars } : {}),
   };
 }
+
+/**
+ * Effective related-context character budget after the combined cap: `maxContextChars`, further
+ * capped by `maxTotalChars - filteredDiffChars` (never below `0`) when a combined cap is set.
+ * Shared by the code slicer, the manifest collector, the README collector and `main.ts`.
+ */
+export function effectiveContextBudgetChars(
+  maxContextChars: number,
+  maxTotalChars: number | undefined,
+  filteredDiffChars: number,
+): number {
+  return maxTotalChars === undefined
+    ? maxContextChars
+    : Math.min(maxContextChars, Math.max(0, maxTotalChars - filteredDiffChars));
+}

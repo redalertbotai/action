@@ -2174,3 +2174,273 @@ describe('README related-context integration', () => {
     expect(related.some((item) => item['filePath'] === 'README.md')).toBe(false);
   });
 });
+
+describe('manifest related-context integration', () => {
+  const PYPROJECT = [
+    '[project]',
+    'name = "sample-service"',
+    'dependencies = [',
+    '  "fastapi>=0.110",',
+    '  "uvicorn>=0.29",',
+    ']',
+    '',
+  ].join('\n');
+  const PACKAGE_JSON = JSON.stringify(
+    { name: 'web', dependencies: { next: '14.0.0' } },
+    null,
+    2,
+  );
+
+  /** Spy-instrumented in-memory reader so tests can assert on root listing and reads. */
+  function spyingReader(files: Record<string, string>) {
+    const reader = new InMemoryWorkspaceReader(files);
+    const listRootFiles = vi.spyOn(reader, 'listRootFiles');
+    const readFile = vi.spyOn(reader, 'readFile');
+    const listSourceFiles = vi.spyOn(reader, 'listSourceFiles');
+    return { reader, listRootFiles, readFile, listSourceFiles };
+  }
+
+  function wireRelatedContext(bodies: readonly string[]): Array<Record<string, unknown>> {
+    expect(bodies).toHaveLength(1);
+    const body = JSON.parse(bodies[0] ?? '{}') as { relatedContext?: Array<Record<string, unknown>> };
+    return body.relatedContext ?? [];
+  }
+
+  function manifestItems(related: readonly Record<string, unknown>[]): Array<Record<string, unknown>> {
+    return related.filter((item) => !String(item['filePath']).includes('/'));
+  }
+
+  it('sends a root manifest without new fields and keeps code before it', async () => {
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader: new InMemoryWorkspaceReader({ ...WORKSPACE_FILES, 'pyproject.toml': PYPROJECT }),
+    });
+
+    await runAction(deps);
+
+    const related = wireRelatedContext(fetchBodies);
+    const manifest = related.find((item) => item['filePath'] === 'pyproject.toml');
+    expect(manifest).toBeDefined();
+    expect(String(manifest?.['content'])).toContain('fastapi');
+    expect(Object.keys(manifest ?? {}).sort()).toEqual(['content', 'filePath']);
+    expect(manifest?.['symbol']).toBeUndefined();
+    expect(manifest?.['startLine']).toBeUndefined();
+
+    const codeIndex = related.findIndex((item) => item['filePath'] === 'src/math.ts');
+    const manifestIndex = related.findIndex((item) => item['filePath'] === 'pyproject.toml');
+    expect(codeIndex).toBeGreaterThanOrEqual(0);
+    expect(codeIndex).toBeLessThan(manifestIndex);
+
+    const body = JSON.parse(fetchBodies[0] ?? '{}') as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(
+      [
+        'commitSha',
+        'existingThreads',
+        'filteredDiff',
+        'language',
+        'prNumber',
+        'pr_description',
+        'pr_title',
+        'provider',
+        'relatedContext',
+        'repoSlug',
+      ].sort(),
+    );
+    expect(body['repositoryManifests']).toBeUndefined();
+  });
+
+  it('orders code, lexically sorted manifests and README last', async () => {
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader: new InMemoryWorkspaceReader({
+        ...WORKSPACE_FILES,
+        'package.json': PACKAGE_JSON,
+        'pyproject.toml': PYPROJECT,
+        'README.md': '# Acme\n\nProject overview and setup instructions.',
+      }),
+    });
+
+    await runAction(deps);
+
+    const related = wireRelatedContext(fetchBodies);
+    const paths = related.map((item) => item['filePath']);
+    const codeIndex = paths.indexOf('src/math.ts');
+    const packageIndex = paths.indexOf('package.json');
+    const pyprojectIndex = paths.indexOf('pyproject.toml');
+    const readmeIndex = paths.indexOf('README.md');
+    expect(codeIndex).toBeGreaterThanOrEqual(0);
+    expect(codeIndex).toBeLessThan(packageIndex);
+    expect(packageIndex).toBeLessThan(pyprojectIndex);
+    expect(pyprojectIndex).toBeLessThan(readmeIndex);
+    expect(readmeIndex).toBe(related.length - 1);
+  });
+
+  it('still collects manifests when include-readme is false', async () => {
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader: new InMemoryWorkspaceReader({
+        ...WORKSPACE_FILES,
+        'pyproject.toml': PYPROJECT,
+        'README.md': '# Acme\n\nProject overview.',
+      }),
+      getInput: (name) => (name === 'include-readme' ? 'false' : (INPUTS[name] ?? '')),
+    });
+
+    await runAction(deps);
+
+    const paths = wireRelatedContext(fetchBodies).map((item) => item['filePath']);
+    expect(paths).toContain('pyproject.toml');
+    expect(paths).not.toContain('README.md');
+  });
+
+  it('keeps a manifest that is already in the diff', async () => {
+    const manifestDiff = [
+      'diff --git a/pyproject.toml b/pyproject.toml',
+      '--- a/pyproject.toml',
+      '+++ b/pyproject.toml',
+      '@@ -1,1 +1,2 @@',
+      ' [tool.poetry]',
+      '+fastapi = "^0.110"',
+      '',
+    ].join('\n');
+    const { deps, fetchBodies } = makeDeps({
+      diff: manifestDiff,
+      workspaceReader: new InMemoryWorkspaceReader({ 'pyproject.toml': PYPROJECT }),
+      getInput: (name) => (name === 'include-readme' ? 'false' : (INPUTS[name] ?? '')),
+    });
+
+    await runAction(deps);
+
+    const related = wireRelatedContext(fetchBodies);
+    expect(related.some((item) => item['filePath'] === 'pyproject.toml')).toBe(true);
+  });
+
+  it('preserves manifests under heavy code and fits the effective budget', async () => {
+    const protectedFile = Array.from({ length: 600 }, (_, i) => `export const value${i} = ${i};`).join('\n');
+    const app = [
+      "import { computeTotal } from './math';",
+      "import './protected';",
+      'const total = computeTotal([1, 2, 3]);',
+      'console.log(total);',
+      '',
+    ].join('\n');
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader: new InMemoryWorkspaceReader({
+        'src/app.ts': app,
+        'src/math.ts': WORKSPACE_FILES['src/math.ts'] ?? '',
+        'src/protected.ts': protectedFile,
+        'pyproject.toml': PYPROJECT,
+      }),
+      getInput: (name) => (name === 'include-readme' ? 'false' : (INPUTS[name] ?? '')),
+    });
+
+    await runAction(deps);
+
+    const related = wireRelatedContext(fetchBodies);
+    expect(related.some((item) => item['filePath'] === 'pyproject.toml')).toBe(true);
+    expect(JSON.stringify(related).length).toBeLessThanOrEqual(60_000);
+  });
+
+  it('uses effective ingress limits for the manifest slot reserve', async () => {
+    const manyManifests: Record<string, string> = { ...WORKSPACE_FILES };
+    const names = [
+      'pyproject.toml',
+      'requirements.txt',
+      'requirements-dev.txt',
+      'requirements-test.txt',
+      'package.json',
+      'pom.xml',
+      'build.gradle',
+      'build.gradle.kts',
+      'composer.json',
+      'go.mod',
+    ];
+    for (const name of names) {
+      manyManifests[name] = name.endsWith('.json') ? PACKAGE_JSON : `${name} manifest\n`;
+    }
+    const { deps, fetchBodies } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader: new InMemoryWorkspaceReader(manyManifests),
+      getInput: (name) => (name === 'include-readme' ? 'false' : (INPUTS[name] ?? '')),
+    });
+
+    await runAction(deps);
+
+    const related = wireRelatedContext(fetchBodies);
+    // Six slots max under 30 effective items (floor(20%)), not the nominal 10 from 100 items.
+    expect(manifestItems(related).length).toBe(6);
+    expect(JSON.stringify(related).length).toBeLessThanOrEqual(60_000);
+  });
+
+  it('does not access the workspace for manifests when context is disabled', async () => {
+    for (const input of ['max-context-chars', 'max-context-items'] as const) {
+      const { reader, listRootFiles, readFile, listSourceFiles } = spyingReader({
+        ...WORKSPACE_FILES,
+        'pyproject.toml': PYPROJECT,
+      });
+      const { deps, fetchBodies } = makeDeps({
+        diff: CONTEXT_DIFF,
+        workspaceReader: reader,
+        getInput: (name) => {
+          if (name === input) {
+            return '0';
+          }
+          return name === 'include-readme' ? 'false' : (INPUTS[name] ?? '');
+        },
+      });
+
+      await runAction(deps);
+
+      expect(wireRelatedContext(fetchBodies)).toEqual([]);
+      expect(listRootFiles).not.toHaveBeenCalled();
+      expect(readFile).not.toHaveBeenCalled();
+      expect(listSourceFiles).not.toHaveBeenCalled();
+    }
+  });
+
+  it('degrades with a sanitized warning when the workspace scan fails', async () => {
+    const reader: WorkspaceReader = {
+      readFile: vi.fn(() => Promise.reject(new Error(`${SAAS_KEY} secret value`))),
+      listSourceFiles: vi.fn(() => Promise.reject(new Error('boom'))),
+      listRootFiles: vi.fn(() => Promise.reject(new Error(`${SAAS_KEY} failed`))),
+    };
+    const { deps, fetchBodies, failures } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader: reader,
+      getInput: (name) => (name === 'include-readme' ? 'false' : (INPUTS[name] ?? '')),
+    });
+
+    const outcome = await runAction(deps);
+
+    expect(outcome.kind).toBe('completed');
+    expect(failures).toEqual([]);
+    const warnings = vi.mocked(deps.warning).mock.calls.flat().join('\n');
+    expect(warnings).toContain('manifest context skipped: workspace scan failed');
+    expect(warnings).not.toContain(SAAS_KEY);
+    expect(wireRelatedContext(fetchBodies)).toEqual([]);
+  });
+
+  it('keeps manifest content and secret material out of logs and summary', async () => {
+    const secretValue = 'sk-live-manifest-secret-42';
+    const { deps, fetchBodies, infos, summaries } = makeDeps({
+      diff: CONTEXT_DIFF,
+      workspaceReader: new InMemoryWorkspaceReader({
+        ...WORKSPACE_FILES,
+        'pyproject.toml': `${PYPROJECT}# token ${secretValue}\n`,
+      }),
+      getInput: (name) => (name === 'include-readme' ? 'false' : (INPUTS[name] ?? '')),
+    });
+
+    await runAction(deps);
+
+    const manifest = wireRelatedContext(fetchBodies).find((item) => item['filePath'] === 'pyproject.toml');
+    expect(String(manifest?.['content'])).toContain('fastapi');
+
+    const logs = [...infos, ...summaries, ...vi.mocked(deps.warning).mock.calls.flat()].join('\n');
+    expect(logs).not.toContain('fastapi');
+    expect(logs).not.toContain(secretValue);
+    expect(logs).not.toContain('pyproject.toml');
+    expect(infos.join('\n')).toContain('manifest context:');
+  });
+});

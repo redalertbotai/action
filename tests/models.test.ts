@@ -72,11 +72,13 @@ describe('RelatedContextItem', () => {
     );
   });
 
-  it('accepts both ContextRelation values', () => {
-    const relations: readonly ContextRelation[] = ['definition', 'caller'];
-    expect(relations).toHaveLength(2);
+  it('accepts all ContextRelation values', () => {
+    const relations: readonly ContextRelation[] = ['definition', 'caller', 'readme', 'manifest'];
+    expect(relations).toHaveLength(4);
     const caller: RelatedContextItem = { ...item, relation: 'caller' };
+    const manifest: RelatedContextItem = { ...item, relation: 'manifest' };
     expect(caller.relation).toBe('caller');
+    expect(manifest.relation).toBe('manifest');
   });
 });
 

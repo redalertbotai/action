@@ -5,6 +5,7 @@ import {
   INGRESS_LIMITS_PATH,
 } from '../src/client/ingress_limits';
 import {
+  effectiveContextBudgetChars,
   PAYLOAD_ENVELOPE_SAFETY_MARGIN_CHARS,
   resolveIngressLimits,
   type ConfiguredIngressLimits,
@@ -131,6 +132,25 @@ describe('resolveIngressLimits', () => {
       { ...SERVER_LIMITS, maxDiffChars: 100_000, maxRelatedContextChars: 20_000 },
     );
     expect(effective.maxTotalChars).toBe(120_000);
+  });
+});
+
+describe('effectiveContextBudgetChars', () => {
+  it('returns maxContextChars when there is no combined cap', () => {
+    expect(effectiveContextBudgetChars(100_000, undefined, 250_000)).toBe(100_000);
+  });
+
+  it('applies the combined cap reduced by the filtered diff size', () => {
+    expect(effectiveContextBudgetChars(100_000, 150_000, 40_000)).toBe(100_000);
+    expect(effectiveContextBudgetChars(100_000, 150_000, 100_000)).toBe(50_000);
+  });
+
+  it('clamps to 0 when the diff already exceeds the combined cap', () => {
+    expect(effectiveContextBudgetChars(100_000, 120_000, 150_000)).toBe(0);
+  });
+
+  it('preserves maxContextChars when it is the smaller bound', () => {
+    expect(effectiveContextBudgetChars(20_000, 500_000, 10_000)).toBe(20_000);
   });
 });
 
